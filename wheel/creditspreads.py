@@ -54,7 +54,7 @@ from wheel.parser import ASSIGNED, EXPIRED, OPTION_MULTIPLIER
 # Bumped whenever /api/spreads gains or changes a field the page reads.
 # spreads.js expects the same number, so a server still running older code
 # says "restart" instead of showing blanks. Must match SPREADS_API_VERSION there.
-API_VERSION = 4
+API_VERSION = 5
 
 BULL_PUT = "BULL_PUT"
 BEAR_CALL = "BEAR_CALL"
@@ -485,6 +485,12 @@ def spread_width(short_strike: float, long_strike: float) -> float:
     return abs(short_strike - long_strike)
 
 
+def credit_pct_of_width(credit: float, width: float) -> float:
+    """Credit as % of the width: credit / width x 100. Not return on risk,
+    which divides by (width - credit)."""
+    return credit / width * 100
+
+
 def max_profit_per_contract(credit: float) -> float:
     return credit * OPTION_MULTIPLIER
 
@@ -638,7 +644,7 @@ class SpreadCandidate:
 
     @property
     def credit_pct_of_width(self) -> float | None:
-        return None if self.credit is None or self.width <= 0 else self.credit / self.width * 100
+        return None if self.credit is None or self.width <= 0 else credit_pct_of_width(self.credit, self.width)
 
     @property
     def return_on_risk_pct(self) -> float | None:
@@ -745,7 +751,7 @@ def evaluate_spread(
                 Check("credit", "Credit / width", False, f"Selling at the bid and buying at the ask pays {_usd(credit)}, no credit.")
             )
         else:
-            ratio = credit / width * 100
+            ratio = credit_pct_of_width(credit, width)
             ok = ratio + _EPS >= settings.min_credit_pct_of_width
             checks.append(
                 Check(
@@ -1323,6 +1329,93 @@ ACTION_REVIEW = "review"
 ACTION_HOLD = "hold"
 ACTION_UNVERIFIED = "unverified"
 
+# Whether the closing quote can be trusted, kept separate from the action.
+# "stale" quotes are real, consistent prices that are just old (every quote
+# outside market hours), so their closing cost and P/L are still shown and
+# still drive the exit rules, with a warning. "missing" and "unreliable"
+# quotes produce no unrealized P/L at all.
+QUOTE_VALID = "valid"
+QUOTE_STALE = "stale"
+QUOTE_MISSING = "missing"
+QUOTE_UNRELIABLE = "unreliable"
+
+# How serious a triggered condition is. Worded on the card too, so it never
+# relies on colour alone.
+SEVERITY_ALERT = "alert"
+SEVERITY_WARNING = "warning"
+SEVERITY_INFO = "info"
+SEVERITY_GOOD = "good"
+
+
+@dataclass(frozen=True)
+class CloseQuoteCheck:
+    """Validation of the two quotes behind an open spread's closing cost."""
+
+    status: str
+    warning: str | None
+
+    @property
+    def pl_valid(self) -> bool:
+        """True when a P/L from this quote may be shown as a dependable
+        figure: the prices are consistent, even if old."""
+        return self.status in (QUOTE_VALID, QUOTE_STALE)
+
+
+def check_close_quote(
+    short: LegQuote | None,
+    long: LegQuote | None,
+    width: float,
+    timing: QuoteTiming | None,
+    now: datetime,
+) -> CloseQuoteCheck:
+    """Is short ask - long bid a closing cost the card can rely on? Checked in
+    order: a quote on both legs, a bid and an ask on each, no negative price,
+    no crossed leg (bid above ask), a closing cost from $0 up to the width
+    (buying back a vertical can't cost more than its width or pay you), then
+    the option prices' age (the same 20-minute rule as everywhere on this
+    tab). The closing cost itself is never clamped or replaced."""
+    if short is None or long is None:
+        return CloseQuoteCheck(QUOTE_MISSING, "No quote listed for one or both legs.")
+    for name, leg in (("short", short), ("long", long)):
+        if leg.bid is None or leg.ask is None:
+            return CloseQuoteCheck(QUOTE_MISSING, f"The {name} leg has no bid or no ask right now.")
+        if leg.bid < 0 or leg.ask < 0:
+            return CloseQuoteCheck(QUOTE_UNRELIABLE, f"The {name} leg shows a negative price.")
+        if leg.ask < leg.bid:
+            return CloseQuoteCheck(
+                QUOTE_UNRELIABLE, f"The {name} leg's bid {_usd(leg.bid)} is above its ask {_usd(leg.ask)}."
+            )
+        if leg.ask <= 0:
+            return CloseQuoteCheck(QUOTE_MISSING, f"The {name} leg has no ask right now.")
+    debit = executable_close_debit(short, long)
+    if debit < -_CENT:
+        return CloseQuoteCheck(
+            QUOTE_UNRELIABLE, f"The quoted closing cost {_usd(debit)} is below $0, which a real market can't offer."
+        )
+    if debit > width + _CENT:
+        return CloseQuoteCheck(
+            QUOTE_UNRELIABLE,
+            f"The quoted closing cost {_usd(debit)} is above the spread width ({_usd(width)}), "
+            "so the quotes are unreliable.",
+        )
+    if timing is not None:
+        status, _ = timing.status(now)
+        if status == "STALE":
+            return CloseQuoteCheck(QUOTE_STALE, timing.payload(now)["label"] + ".")
+        if status == "UNKNOWN":
+            return CloseQuoteCheck(QUOTE_STALE, "Option price time unknown, so the quote may be old.")
+    return CloseQuoteCheck(QUOTE_VALID, None)
+
+
+@dataclass(frozen=True)
+class Condition:
+    """One triggered rule or warning on an open spread. Every one that applies
+    is listed; the primary action is chosen separately, by priority."""
+
+    code: str
+    severity: str
+    label: str
+
 
 @dataclass(frozen=True)
 class Guidance:
@@ -1333,7 +1426,7 @@ class Guidance:
     timing: QuoteTiming | None
     short_quote: LegQuote | None
     long_quote: LegQuote | None
-    closing_debit: float | None  # executable, per share
+    closing_debit: float | None  # executable, per share, as quoted (never clamped)
     closing_debit_mid: float | None
     short_delta: float | None
     target_debit: float
@@ -1343,19 +1436,34 @@ class Guidance:
     action_label: str
     reason: str
     flags: tuple[str, ...]
+    quote_check: CloseQuoteCheck
+    conditions: tuple[Condition, ...]
 
     @property
     def unrealized_pl(self) -> float | None:
-        """(credit - closing debit) x 100 x open contracts, before closing fees."""
-        if self.closing_debit is None:
+        """(credit - closing debit) x 100 x open contracts, before closing fees.
+        ``None`` without a closing cost or when its quotes failed validation."""
+        if self.closing_debit is None or not self.quote_check.pl_valid:
             return None
         return (self.position.credit - self.closing_debit) * OPTION_MULTIPLIER * self.position.contracts_open
 
     @property
     def pct_of_max_profit(self) -> float | None:
-        if self.closing_debit is None or self.position.credit <= _EPS:
+        if self.closing_debit is None or not self.quote_check.pl_valid or self.position.credit <= _EPS:
             return None
         return (self.position.credit - self.closing_debit) / self.position.credit * 100
+
+    @property
+    def max_profit_open(self) -> float:
+        """Best case at expiration for the contracts still open, before fees."""
+        return max_profit_per_contract(self.position.credit) * self.position.contracts_open
+
+    @property
+    def max_loss_open(self) -> float:
+        """Worst case at expiration for the contracts still open, before fees:
+        (width - credit) x 100 x open contracts. Contractual, so it never
+        depends on a quote."""
+        return max_loss_per_contract(self.position.width, self.position.credit) * self.position.contracts_open
 
     @property
     def distance_to_short_pct(self) -> float | None:
@@ -1365,6 +1473,84 @@ class Guidance:
             return None
         gap = self.spot - self.position.short_strike
         return (gap if self.position.strategy == BULL_PUT else -gap) / self.spot * 100
+
+
+def spread_conditions(
+    position: SpreadPosition,
+    *,
+    dte: int,
+    exit_date: date,
+    settings: SpreadSettings,
+    spot: float | None,
+    debit: float | None,
+    target: float,
+    trigger: float,
+    delta: float | None,
+    quote_check: CloseQuoteCheck,
+    timing: QuoteTiming | None,
+    now: datetime,
+) -> list[Condition]:
+    """Every rule and warning that applies right now, in action-priority
+    order. A rule whose input is missing (no quote, no price, no delta) is
+    not counted as triggered; the missing quote is its own condition."""
+    out: list[Condition] = []
+    if dte < 0:
+        out.append(Condition("past_expiration", SEVERITY_ALERT, f"Expired {_day(position.expiry)} but still open in your history."))
+    if position.is_broken:
+        out.append(Condition("one_leg_open", SEVERITY_ALERT, "One leg has more contracts open than the other; the loss is not capped by the width."))
+    if debit is not None and debit <= target + _CENT:
+        out.append(Condition("profit_target", SEVERITY_GOOD, f"Profit target reached: closing cost {_usd(debit)} is at or below {_usd(target)}."))
+    if debit is not None and debit + _CENT >= trigger:
+        out.append(Condition("loss_trigger", SEVERITY_ALERT, f"Loss trigger reached: closing cost {_usd(debit)} is at or above {_usd(trigger)}."))
+    if dte <= settings.time_exit_dte:
+        when = "is today" if dte == settings.time_exit_dte else "has passed"
+        out.append(
+            Condition(
+                "time_exit",
+                SEVERITY_WARNING,
+                f"Time exit date {_day(exit_date)} {when} ({dte} DTE; your rule is {settings.time_exit_dte} DTE).",
+            )
+        )
+    if spot is not None and (spot < position.short_strike if position.strategy == BULL_PUT else spot > position.short_strike):
+        out.append(
+            Condition(
+                "strike_breached",
+                SEVERITY_ALERT,
+                f"Price {_usd(spot)} has crossed the short strike {_strike(position.short_strike)}.",
+            )
+        )
+    if delta is not None and delta + _EPS >= SHORT_DELTA_ALERT:
+        out.append(
+            Condition(
+                "high_delta",
+                SEVERITY_WARNING,
+                f"Short delta is {delta * 100:.0f}, at or above {SHORT_DELTA_ALERT * 100:.0f}.",
+            )
+        )
+    if quote_check.status == QUOTE_MISSING:
+        out.append(Condition("quote_missing", SEVERITY_WARNING, quote_check.warning or "No usable quote."))
+    elif quote_check.status == QUOTE_UNRELIABLE:
+        out.append(Condition("quote_unreliable", SEVERITY_ALERT, quote_check.warning or "The quotes are unreliable."))
+    # Age is judged on its own, even when the prices are also inconsistent,
+    # so a quote that is both old and wrong shows both problems.
+    if timing is not None and timing.status(now)[0] != "FRESH":
+        out.append(Condition("quote_stale", SEVERITY_WARNING, "Quotes are not current; recheck before acting."))
+    lead = timing.price_lead_minutes() if timing is not None else None
+    if lead is not None and lead >= PRICE_LEAD_NOTE_MINUTES and quote_check.status != QUOTE_MISSING:
+        out.append(
+            Condition(
+                "price_newer_than_quotes",
+                SEVERITY_INFO,
+                f"The stock price is {_age_text(lead)} newer than the option prices, so closing cost and P/L can lag a fast move.",
+            )
+        )
+    return out
+
+
+# The conditions that were the warning line under a row before conditions
+# existed; ``Guidance.flags`` keeps them, in this order, for the reasons that
+# quote them.
+_FLAG_CODES = ("strike_breached", "high_delta", "quote_stale", "quote_unreliable")
 
 
 def manage_spread(
@@ -1380,7 +1566,12 @@ def manage_spread(
     """Exit guidance for one open spread. Priority when several apply:
     past expiration in the ledger > one leg open > profit target > loss
     threshold > time exit > short strike under pressure > no quote > hold.
-    A trigger is a prompt to act, never an automatic close."""
+    A trigger is a prompt to act, never an automatic close. Every condition
+    that applies is also returned (``conditions``), whichever one won.
+
+    The exit rules read the quoted closing cost even when its quotes failed
+    validation, so a quote warning never hides a rule; but a P/L or "more at
+    risk" figure is only ever stated from a quote that passed."""
     right = STRATEGY_RIGHT[position.strategy]
     dte = (position.expiry - today).days
     credit = position.credit
@@ -1390,70 +1581,85 @@ def manage_spread(
     short_q = chain.quote(position.short_strike, right) if chain else None
     long_q = chain.quote(position.long_strike, right) if chain else None
     spot = chain.spot if chain else None
+    timing = chain.timing if chain else None
     debit = executable_close_debit(short_q, long_q)
     debit_mid = mid_close_debit(short_q, long_q)
     delta = short_leg_delta(spot=spot, short=short_q, right=right, days=dte, risk_free_rate=risk_free_rate)
     n = position.contracts_open
+    if chain is None:
+        quote_check = CloseQuoteCheck(QUOTE_MISSING, chain_unavailable_reason or "Option prices couldn't be loaded.")
+    else:
+        quote_check = check_close_quote(short_q, long_q, position.width, timing, now)
 
-    flags: list[str] = []
-    breached = spot is not None and (
-        spot < position.short_strike if position.strategy == BULL_PUT else spot > position.short_strike
+    conditions = spread_conditions(
+        position,
+        dte=dte,
+        exit_date=exit_date,
+        settings=settings,
+        spot=spot,
+        debit=debit,
+        target=target,
+        trigger=trigger,
+        delta=delta,
+        quote_check=quote_check,
+        timing=timing,
+        now=now,
     )
-    if breached:
-        flags.append(f"Price {_usd(spot)} has crossed the short strike {_strike(position.short_strike)}.")
-    if delta is not None and delta + _EPS >= SHORT_DELTA_ALERT:
-        flags.append(f"Short delta is {delta * 100:.0f}, at or above {SHORT_DELTA_ALERT * 100:.0f}.")
-    if chain is not None:
-        status, _ = chain.timing.status(now)
-        if status != "FRESH":
-            flags.append("Quotes are not current; recheck before acting.")
-    if debit is not None and debit > position.width + _CENT:
-        flags.append("The quoted closing cost is above the spread width, so the quotes are unreliable.")
+    codes = {c.code for c in conditions}
+    flags = [c.label for code in _FLAG_CODES for c in conditions if c.code == code]
 
     def guidance(action: str, label: str, reason: str) -> Guidance:
         return Guidance(
-            position, today, dte, spot, chain.timing if chain else None, short_q, long_q, debit, debit_mid, delta,
-            target, trigger, exit_date, action, label, reason, tuple(flags),
+            position, today, dte, spot, timing, short_q, long_q, debit, debit_mid, delta,
+            target, trigger, exit_date, action, label, reason, tuple(flags), quote_check, tuple(conditions),
         )
 
-    pl_now = None if debit is None else (credit - debit) * OPTION_MULTIPLIER * n
-    still_at_risk = None if debit is None else (position.width - debit) * OPTION_MULTIPLIER * n
+    pl_reliable = debit is not None and quote_check.pl_valid
+    pl_now = (credit - debit) * OPTION_MULTIPLIER * n if pl_reliable else None
+    still_at_risk = (position.width - debit) * OPTION_MULTIPLIER * n if pl_reliable else None
+    unknown_pl = (
+        "The quotes are unreliable, so the P/L is unknown; get a live quote from your broker before closing."
+        if debit is not None and not pl_reliable
+        else "No current quote, so the P/L is unknown; check the price before closing."
+    )
 
-    if dte < 0:
+    if "past_expiration" in codes:
         return guidance(
             ACTION_REVIEW,
             "CHECK BROKER: PAST EXPIRATION",
             f"Expired {_day(position.expiry)} but the ledger still shows it open. Load your latest export to record "
             "how it settled (expired, closed or assigned).",
         )
-    if position.is_broken:
+    if "one_leg_open" in codes:
         return guidance(
             ACTION_REVIEW,
             "REVIEW: ONE LEG OPEN",
             f"Short has {position.short.remaining:g} contract(s) open and long has {position.long.remaining:g}. "
             "The loss is no longer capped by the width.",
         )
-    if debit is not None and debit <= target + _CENT:
+    if "profit_target" in codes:
+        locks = f" Locks in about {_usd(pl_now)} before fees." if pl_now is not None else f" {unknown_pl}"
         return guidance(
             ACTION_CLOSE,
             "CLOSE: PROFIT TARGET REACHED",
             f"Closing costs {_usd(debit)}, at or below the {_usd(target)} target "
-            f"({settings.profit_target_pct:g}% of the {_usd(credit)} credit). Locks in about {_usd(pl_now)} before fees.",
+            f"({settings.profit_target_pct:g}% of the {_usd(credit)} credit).{locks}",
         )
-    if debit is not None and debit + _CENT >= trigger:
+    if "loss_trigger" in codes:
+        if pl_now is not None:
+            outcome = (
+                f" Closing now loses about {_usd(-pl_now)} before fees; holding risks up to {_usd(still_at_risk)} more."
+            )
+        else:
+            outcome = f" {unknown_pl}"
         return guidance(
             ACTION_CLOSE,
             "LOSS THRESHOLD REACHED: REVIEW TO CLOSE",
-            f"Closing costs {_usd(debit)}, at or above {settings.loss_multiple:g}x the credit ({_usd(trigger)}). "
-            f"Closing now loses about {_usd(-pl_now if pl_now is not None else None)} before fees; "
-            f"holding risks up to {_usd(still_at_risk)} more.",
+            f"Closing costs {_usd(debit)}, at or above {settings.loss_multiple:g}x the credit ({_usd(trigger)}).{outcome}",
         )
-    if dte <= settings.time_exit_dte:
+    if "time_exit" in codes:
         if pl_now is None:
-            reason = (
-                f"{dte} DTE, at or past the {settings.time_exit_dte}-DTE exit ({_day(exit_date)}). "
-                "No current quote, so the P/L is unknown; check the price before closing."
-            )
+            reason = f"{dte} DTE, at or past the {settings.time_exit_dte}-DTE exit ({_day(exit_date)}). {unknown_pl}"
         elif pl_now >= 0:
             reason = (
                 f"{dte} DTE, at or past the {settings.time_exit_dte}-DTE exit. Closing now keeps about "
@@ -1467,8 +1673,7 @@ def manage_spread(
         # The label shows the spread's own DTE; the reason names the rule's
         # threshold. Showing the threshold made a 0-DTE trade read "21 DTE".
         return guidance(ACTION_CLOSE, f"CLOSE: TIME EXIT ({dte} DTE)", reason)
-    pressured = breached or (delta is not None and delta + _EPS >= SHORT_DELTA_ALERT)
-    if pressured:
+    if "strike_breached" in codes or "high_delta" in codes:
         return guidance(
             ACTION_REVIEW,
             "REVIEW: SHORT STRIKE UNDER PRESSURE",
@@ -1756,7 +1961,13 @@ def guidance_tip(g: Guidance, settings: SpreadSettings, now: datetime) -> str:
         ]
         if g.timing is not None:
             lines.append(f"  {g.timing.payload(now)['label']}.")
+    if g.quote_check.status in (QUOTE_UNRELIABLE, QUOTE_MISSING):
+        lines.append(f"  Quote {g.quote_check.status}: {g.quote_check.warning}")
     lines += ["", f"Time exit: {_day(g.time_exit_date)}"]
+    # The raw quotes, so a reader can check them against the broker, valid or not.
+    for name, strike, quote in (("Short", p.short_strike, g.short_quote), ("Long", p.long_strike, g.long_quote)):
+        if quote is not None:
+            lines.append(f"{name} {_strike(strike)} bid / ask: {_usd(quote.bid)} / {_usd(quote.ask)}")
     return "\n".join(lines)
 
 
@@ -1903,7 +2114,12 @@ def guidance_payload(g: Guidance, settings: SpreadSettings, now: datetime) -> di
             "closing_debit_now": _round(g.closing_debit, 2),
             "closing_debit_mid": _round(g.closing_debit_mid, 3),
             "unrealized_pl": _round(g.unrealized_pl),
+            "unrealized_pl_valid": g.unrealized_pl is not None,
+            "quote_status": g.quote_check.status,
+            "quote_warning": g.quote_check.warning,
             "pct_of_max_profit": _round(g.pct_of_max_profit, 1),
+            "max_profit_open": round(g.max_profit_open, 2),
+            "max_loss_open": round(g.max_loss_open, 2),
             "distance_to_short_pct": _round(g.distance_to_short_pct, 2),
             "short_delta": _round(g.short_delta * 100 if g.short_delta is not None else None, 1),
             "target_debit": round(g.target_debit, 2),
@@ -1915,6 +2131,7 @@ def guidance_payload(g: Guidance, settings: SpreadSettings, now: datetime) -> di
             "action_label": g.action_label,
             "reason": g.reason,
             "flags": list(g.flags),
+            "conditions": [{"code": c.code, "severity": c.severity, "label": c.label} for c in g.conditions],
             "tip": guidance_tip(g, settings, now),
         }
     )

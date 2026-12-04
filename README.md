@@ -146,7 +146,7 @@ Exports are merged and deduplicated without double-counting trades. Repeated fil
 
 For best results, combine exports from the **same account**.
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the merge and deduplication rules.
+See [docs/ingest.md](docs/ingest.md) for the merge and deduplication rules.
 
 ### Portfolio Positions
 
@@ -255,7 +255,7 @@ Assignment equity legs are taken from the broker export when available. Otherwis
 
 If shares supporting a covered call predate the available export history, their cost basis is unknown. The tracker reports stock P/L as zero, flags the cycle, and estimates capital at `strike × 100`.
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the accounting and cycle rules.
+See [docs/engine.md](docs/engine.md) and [docs/metrics.md](docs/metrics.md) for the cycle and accounting rules.
 
 ## Dashboard
 
@@ -350,7 +350,7 @@ This section sits above the filter row — it always reflects the full account, 
 * **A money-weighted (XIRR) return** on the actual account, compared against the same dollars invested in SPY on the same dates. Deposits and withdrawals found in the transaction history are replayed into both sides identically, so the comparison isolates whether the strategy beat a buy-and-hold benchmark from whether money happened to arrive before a rally.
 * **Value added** — the dollar difference between the actual account and the SPY simulation, as of the most recent snapshot.
 
-SPY price history is fetched once from a free, no-key public source and cached under `data/`; after the first fetch it works offline. See [docs/DESIGN.md](docs/DESIGN.md) for the cash-flow classification and benchmark-replay methodology.
+SPY price history is fetched once from a free, no-key public source and cached under `data/`; after the first fetch it works offline. See [docs/net-worth-benchmark.md](docs/net-worth-benchmark.md) for the cash-flow classification and benchmark-replay methodology.
 
 ## Reconciliation
 
@@ -478,6 +478,6 @@ Capital is estimated because the supporting shares predate the available export 
 | `wheel/static/`        | Dashboard (Dashboard / Planner / Realized Gains / Trade Log tabs) |
 | `tests/`               | Tests                                          |
 | `Dockerfile` `docker-compose.yml` `docker-compose.hosted.yml` `docker-entrypoint.sh` | Container packaging (see [Docker](#docker)) |
-| `docs/DESIGN.md`       | Detailed design and accounting rules           |
+| `docs/`                | Developer docs, one file per area (start at `docs/README.md`) |
 
-For the detailed implementation decisions, edge cases, validation results, and accounting model, see [docs/DESIGN.md](docs/DESIGN.md).
+For how each part works and where to make changes, start at [docs/README.md](docs/README.md).

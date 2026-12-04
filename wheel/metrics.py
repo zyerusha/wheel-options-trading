@@ -1686,7 +1686,7 @@ def wheel_state_breakdown(cycles: Sequence[Cycle], through: date) -> dict:
     (e.g. a position opened in November, still active, viewed under a
     "year to date" filter starting January 1) is invisible to the
     P&L-scoped cycle list entirely, understating this exactly the way
-    ``docs/DESIGN.md``'s "Filtering" section already documents and solves
+    ``docs/metrics.md``'s "Filtering" section already documents and solves
     for the Capital deployed chart via this same capital_cycles/``since``
     split -- this function is that same fix applied to this new figure.
 

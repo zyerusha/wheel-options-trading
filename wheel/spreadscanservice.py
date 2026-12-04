@@ -695,6 +695,7 @@ class ScanService:
             scanner.opportunity_payload(
                 scored, rank, technicals=snapshot.technicals.get(scored.raw.ticker), settings=settings, management=management,
                 account_value=account_value, risk_free_rate=self._risk_free_rate, list_warnings=list_warnings.get(scored.raw.id, ()),
+                exposure=exposure,
             )
             for rank, scored in enumerate(ranked.top, start=1)
         ]

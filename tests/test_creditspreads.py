@@ -918,5 +918,265 @@ class TestDashboardPayload(unittest.TestCase):
         self.assertEqual(payload["performance"]["closed_count"], 2)
 
 
+
+# ---------------------------------------------------------------- closing-quote reliability and conditions
+
+QQQ_TRADE = [
+    # The IRA's real 2026-10-30 fills (see test_real_qqq_bull_put_net_collected_and_breakeven).
+    tx("2026-10-30", STO, "-QQQ261130P660", -3, 8.38, 2511.95, commission=1.95, fees=0.10),
+    tx("2026-10-30", BTO, "-QQQ261130P655", 3, 7.48, -2245.99, commission=1.95, fees=0.04),
+]
+QQQ_EXPIRY = date(2026, 11, 30)
+QQQ_TODAY = date(2026, 11, 22)
+QQQ_NOW = datetime(2026, 11, 22, 15, 0, tzinfo=timezone.utc)
+
+
+def qqq_chain_snapshot(as_of=QQQ_NOW):
+    """Short 660 ask 8.38, long 655 bid 1.94: a $6.44 closing cost on a $5 spread."""
+    def contract(strike, bid, ask):
+        # A last trade at as_of makes the option prices current (options_as_of).
+        return OptionContractQuote(f"QQQP{strike}", strike, "P", bid, ask, None, as_of, 0.20, True, 500, 10)
+
+    return OptionChainSnapshot("QQQ", QQQ_EXPIRY, 608.45, as_of, (contract(660.0, 8.10, 8.38), contract(655.0, 1.94, 2.20)))
+
+
+class TestCloseQuoteCheck(unittest.TestCase):
+    """cs.check_close_quote on a $5-wide spread."""
+
+    def check(self, short, long, *, width=5.0, as_of=NOW):
+        return cs.check_close_quote(short, long, width, cs.QuoteTiming(as_of, as_of), NOW)
+
+    def test_a_consistent_current_quote_is_valid(self):
+        result = self.check(cs.LegQuote(500, 0.90, 0.95, 0.2), cs.LegQuote(495, 0.20, 0.25, 0.2))
+        self.assertEqual((result.status, result.warning), (cs.QUOTE_VALID, None))
+        self.assertTrue(result.pl_valid)
+
+    def test_missing_leg_or_side_is_missing(self):
+        good = cs.LegQuote(495, 0.20, 0.25, 0.2)
+        self.assertEqual(self.check(None, good).status, cs.QUOTE_MISSING)
+        self.assertEqual(self.check(cs.LegQuote(500, None, 0.95, 0.2), good).status, cs.QUOTE_MISSING)
+        self.assertEqual(self.check(cs.LegQuote(500, 0.90, None, 0.2), good).status, cs.QUOTE_MISSING)
+        self.assertEqual(self.check(cs.LegQuote(500, 0.0, 0.0, 0.2), good).status, cs.QUOTE_MISSING)
+        self.assertFalse(self.check(None, good).pl_valid)
+
+    def test_negative_or_crossed_leg_is_unreliable(self):
+        good = cs.LegQuote(495, 0.20, 0.25, 0.2)
+        negative = self.check(cs.LegQuote(500, -0.10, 0.95, 0.2), good)
+        self.assertEqual(negative.status, cs.QUOTE_UNRELIABLE)
+        self.assertIn("negative", negative.warning)
+        crossed = self.check(cs.LegQuote(500, 1.10, 0.95, 0.2), good)
+        self.assertEqual(crossed.status, cs.QUOTE_UNRELIABLE)
+        self.assertIn("above its ask", crossed.warning)
+
+    def test_closing_cost_above_width_or_below_zero_is_unreliable(self):
+        above = self.check(cs.LegQuote(660, 8.10, 8.38, 0.2), cs.LegQuote(655, 1.94, 2.20, 0.2))
+        self.assertEqual(above.status, cs.QUOTE_UNRELIABLE)
+        self.assertIn("above the spread width", above.warning)
+        self.assertIn("$6.44", above.warning)
+        below = self.check(cs.LegQuote(500, 0.10, 0.15, 0.2), cs.LegQuote(495, 0.40, 0.45, 0.2))
+        self.assertEqual(below.status, cs.QUOTE_UNRELIABLE)
+        self.assertIn("below $0", below.warning)
+
+    def test_exactly_the_width_and_exactly_zero_pass(self):
+        self.assertEqual(self.check(cs.LegQuote(500, 5.0, 5.20, 0.2), cs.LegQuote(495, 0.20, 0.25, 0.2)).status, cs.QUOTE_VALID)
+        self.assertEqual(self.check(cs.LegQuote(500, 0.0, 0.05, 0.2), cs.LegQuote(495, 0.05, 0.10, 0.2)).status, cs.QUOTE_VALID)
+
+    def test_old_prices_are_stale_but_still_usable_for_pl(self):
+        result = self.check(cs.LegQuote(500, 0.90, 0.95, 0.2), cs.LegQuote(495, 0.20, 0.25, 0.2), as_of=NOW - timedelta(minutes=21))
+        self.assertEqual(result.status, cs.QUOTE_STALE)
+        self.assertTrue(result.pl_valid)
+        at_limit = self.check(cs.LegQuote(500, 0.90, 0.95, 0.2), cs.LegQuote(495, 0.20, 0.25, 0.2), as_of=NOW - timedelta(minutes=20))
+        self.assertEqual(at_limit.status, cs.QUOTE_VALID)
+        unknown = cs.check_close_quote(cs.LegQuote(500, 0.90, 0.95, 0.2), cs.LegQuote(495, 0.20, 0.25, 0.2), 5.0,
+                                       cs.QuoteTiming(None, None), NOW)
+        self.assertEqual(unknown.status, cs.QUOTE_STALE)
+
+    def test_inconsistent_prices_outrank_age(self):
+        result = self.check(cs.LegQuote(660, 8.10, 8.38, 0.2), cs.LegQuote(655, 1.94, 2.20, 0.2), as_of=NOW - timedelta(days=1))
+        self.assertEqual(result.status, cs.QUOTE_UNRELIABLE)
+
+
+class TestQuoteReliabilityInGuidance(unittest.TestCase):
+    """manage_spread / guidance_payload with good and bad closing quotes."""
+
+    def setUp(self):
+        (self.position,) = positions_from(opened_put_spread())  # SPY 500/495, $1.00 credit, 1 contract
+        self.expiry = date(2026, 10, 16)
+
+    def manage(self, short, long, *, days_left=30, spot=520.0, as_of=NOW, settings=DEFAULTS, position=None):
+        c = cs.ChainQuotes("SPY", self.expiry, spot, cs.QuoteTiming(as_of, as_of), (short, long), ())
+        return cs.manage_spread(position or self.position, today=self.expiry - timedelta(days=days_left), chain=c,
+                                settings=settings, risk_free_rate=RATE, now=NOW)
+
+    def codes(self, g):
+        return [c.code for c in g.conditions]
+
+    def test_valid_quote_gives_close_debit_and_pl(self):
+        g = self.manage(cs.LegQuote(500.0, 0.70, 0.75, 0.2), cs.LegQuote(495.0, 0.05, 0.10, 0.2))
+        self.assertAlmostEqual(g.closing_debit, 0.70)
+        self.assertAlmostEqual(g.unrealized_pl, 30.0)  # (1.00 - 0.70) x 100 x 1
+        payload = cs.guidance_payload(g, DEFAULTS, NOW)
+        self.assertEqual(payload["quote_status"], "valid")
+        self.assertTrue(payload["unrealized_pl_valid"])
+        self.assertIsNone(payload["quote_warning"])
+        self.assertEqual(payload["unrealized_pl"], 30.0)
+        self.assertEqual(payload["conditions"], [])
+        self.assertEqual(g.action, cs.ACTION_HOLD)
+
+    def test_above_width_keeps_the_raw_debit_but_drops_pl_and_extra_risk(self):
+        g = self.manage(cs.LegQuote(500.0, 6.00, 6.20, 0.2), cs.LegQuote(495.0, 0.10, 0.15, 0.2))
+        self.assertAlmostEqual(g.closing_debit, 6.10)  # not clamped to the $5 width
+        self.assertIsNone(g.unrealized_pl)
+        self.assertIsNone(g.pct_of_max_profit)
+        self.assertEqual(g.action_label, "LOSS THRESHOLD REACHED: REVIEW TO CLOSE")  # the rule still fires
+        self.assertNotIn("more", g.reason)  # no "holding risks up to $X more" from a bad quote
+        self.assertNotIn("loses about", g.reason)
+        self.assertIn("unreliable", g.reason)
+        payload = cs.guidance_payload(g, DEFAULTS, NOW)
+        self.assertEqual(payload["quote_status"], "unreliable")
+        self.assertFalse(payload["unrealized_pl_valid"])
+        self.assertIsNone(payload["unrealized_pl"])
+        self.assertEqual(payload["closing_debit_now"], 6.10)
+        self.assertEqual(payload["max_loss_open"], 400.0)  # contractual, unaffected
+        self.assertIn("Short 500 bid / ask: $6.00 / $6.20", payload["tip"])  # raw quote kept
+
+    def test_missing_quote_has_no_pl_and_no_quote_based_conditions(self):
+        g = self.manage(cs.LegQuote(500.0, None, 0.75, 0.2), cs.LegQuote(495.0, 0.05, 0.10, 0.2))
+        self.assertIsNone(g.closing_debit)
+        self.assertIsNone(g.unrealized_pl)
+        self.assertEqual(g.quote_check.status, cs.QUOTE_MISSING)
+        self.assertEqual(self.codes(g), ["quote_missing"])
+        self.assertEqual(g.action, cs.ACTION_UNVERIFIED)
+
+    def test_no_chain_is_missing_with_the_fetch_reason(self):
+        g = cs.manage_spread(self.position, today=self.expiry - timedelta(days=30), chain=None, settings=DEFAULTS,
+                             risk_free_rate=RATE, now=NOW, chain_unavailable_reason="Option prices couldn't be loaded.")
+        payload = cs.guidance_payload(g, DEFAULTS, NOW)
+        self.assertEqual(payload["quote_status"], "missing")
+        self.assertEqual(payload["quote_warning"], "Option prices couldn't be loaded.")
+        # No price, delta or quote: nothing quote-based is counted as triggered.
+        self.assertEqual([c["code"] for c in payload["conditions"]], ["quote_missing"])
+
+    def test_stale_quote_keeps_pl_and_the_rule_it_triggers(self):
+        g = self.manage(cs.LegQuote(500.0, 2.50, 2.60, 0.2), cs.LegQuote(495.0, 0.50, 0.55, 0.2), as_of=NOW - timedelta(hours=3))
+        self.assertEqual(g.quote_check.status, cs.QUOTE_STALE)
+        self.assertAlmostEqual(g.unrealized_pl, -110.0)
+        self.assertEqual(g.action_label, "LOSS THRESHOLD REACHED: REVIEW TO CLOSE")
+        self.assertIn("$290.00 more", g.reason)
+        self.assertEqual(self.codes(g), ["loss_trigger", "quote_stale"])
+
+    def test_negative_closing_cost_is_unreliable_and_priority_is_unchanged(self):
+        g = self.manage(cs.LegQuote(500.0, 0.05, 0.10, 0.2), cs.LegQuote(495.0, 0.30, 0.35, 0.2))
+        self.assertEqual(g.action_label, "CLOSE: PROFIT TARGET REACHED")
+        self.assertIsNone(g.unrealized_pl)
+        self.assertNotIn("Locks in", g.reason)
+        self.assertEqual(self.codes(g), ["profit_target", "quote_unreliable"])
+
+    def test_every_triggered_condition_is_listed_whichever_action_wins(self):
+        # Loss trigger wins; time exit, breached strike and high delta all apply too.
+        g = self.manage(cs.LegQuote(500.0, 3.00, 3.10, 0.3), cs.LegQuote(495.0, 0.80, 0.85, 0.3), days_left=10, spot=497.0)
+        self.assertEqual(g.action_label, "LOSS THRESHOLD REACHED: REVIEW TO CLOSE")
+        self.assertEqual(self.codes(g), ["loss_trigger", "time_exit", "strike_breached", "high_delta"])
+        self.assertEqual([c.severity for c in g.conditions], ["alert", "warning", "alert", "warning"])
+        # The old warning line is still the same subset, in the same order.
+        self.assertEqual(len(g.flags), 2)
+        self.assertIn("crossed the short strike", g.flags[0])
+
+    def test_a_warning_never_changes_the_primary_action(self):
+        g = self.manage(cs.LegQuote(500.0, 1.00, 1.05, 0.2), cs.LegQuote(495.0, 0.05, 0.10, 0.2), spot=540.0,
+                        as_of=NOW - timedelta(days=1))
+        self.assertEqual(g.action, cs.ACTION_HOLD)
+        self.assertEqual(self.codes(g), ["quote_stale"])
+
+    def test_price_newer_than_option_prices_is_a_note(self):
+        c = cs.ChainQuotes("SPY", self.expiry, 540.0, cs.QuoteTiming(NOW - timedelta(minutes=15), NOW, NOW),
+                           (cs.LegQuote(500.0, 1.00, 1.05, 0.2), cs.LegQuote(495.0, 0.05, 0.10, 0.2)), ())
+        g = cs.manage_spread(self.position, today=self.expiry - timedelta(days=30), chain=c, settings=DEFAULTS,
+                             risk_free_rate=RATE, now=NOW)
+        (note,) = g.conditions
+        self.assertEqual((note.code, note.severity), ("price_newer_than_quotes", "info"))
+        self.assertEqual(g.action, cs.ACTION_HOLD)
+
+    def test_strategy_settings_drive_all_three_exit_rules(self):
+        settings = cs.SpreadSettings(profit_target_pct=60.0, loss_multiple=3.0, time_exit_dte=14)
+        g = self.manage(cs.LegQuote(500.0, 1.00, 1.05, 0.2), cs.LegQuote(495.0, 0.05, 0.10, 0.2), days_left=15,
+                        spot=540.0, settings=settings)
+        self.assertAlmostEqual(g.target_debit, 0.40)  # 1.00 x (1 - 60%)
+        self.assertAlmostEqual(g.loss_trigger, 3.00)  # 1.00 x 3
+        self.assertEqual(g.time_exit_date, self.expiry - timedelta(days=14))
+        self.assertEqual(g.action, cs.ACTION_HOLD)  # 15 DTE is outside a 14-DTE rule
+        at_rule = self.manage(cs.LegQuote(500.0, 1.00, 1.05, 0.2), cs.LegQuote(495.0, 0.05, 0.10, 0.2), days_left=14,
+                              spot=540.0, settings=settings)
+        self.assertEqual(self.codes(at_rule), ["time_exit"])
+        self.assertIn("is today", at_rule.conditions[0].label)
+
+    def test_dte_is_counted_from_today(self):
+        g = self.manage(cs.LegQuote(500.0, 1.00, 1.05, 0.2), cs.LegQuote(495.0, 0.05, 0.10, 0.2), days_left=17, spot=540.0)
+        self.assertEqual(g.dte, 17)
+        self.assertEqual(g.today, self.expiry - timedelta(days=17))
+
+    def test_width_and_contracts_scale_max_loss_for_open_contracts_only(self):
+        # 10-wide, 2 contracts at a $2.00 credit; one closed, one still open.
+        txs = opened_put_spread(short=500, long=490, n=2, short_px=2.50, long_px=0.50) + closed_legs(
+            "2026-09-15", "SPY", "261016", "P", 500, 490, 0.40, 0.10, n=1
+        )
+        (p,) = positions_from(txs)
+        g = self.manage(cs.LegQuote(500.0, 1.00, 1.05, 0.2), cs.LegQuote(490.0, 0.05, 0.10, 0.2), spot=540.0, position=p)
+        self.assertAlmostEqual(p.max_loss, 1600.0)  # (10 - 2) x 100 x 2, every contract opened
+        self.assertAlmostEqual(g.max_loss_open, 800.0)  # (10 - 2) x 100 x 1 still open
+        self.assertAlmostEqual(g.max_profit_open, 200.0)
+        self.assertAlmostEqual(g.unrealized_pl, 100.0)  # (2.00 - (1.05 - 0.05)) x 100 x 1
+
+
+class TestQqqRegression(unittest.TestCase):
+    """QQQ 660/655 bull put, 3 contracts at $0.90, price $608.45, short ask
+    $8.38 and long bid $1.94 ($6.44 to close a $5 spread), 8 DTE on
+    2026-11-22, through the whole Dashboard path."""
+
+    def setUp(self):
+        dashboard = _stub_dashboard(QQQ_TRADE, {("QQQ", QQQ_EXPIRY): qqq_chain_snapshot()}, {})
+        payload = dashboard.build_credit_spreads(cs.SpreadSettings(underlyings=()), today=QQQ_TODAY, now=QQQ_NOW)
+        (self.row,) = payload["open_spreads"]
+        self.performance = payload["performance"]
+
+    def test_action_is_the_loss_threshold_review(self):
+        self.assertEqual(self.row["action"], cs.ACTION_CLOSE)
+        self.assertEqual(self.row["action_label"], "LOSS THRESHOLD REACHED: REVIEW TO CLOSE")
+
+    def test_quote_is_unreliable_and_pl_is_not_shown(self):
+        self.assertEqual(self.row["closing_debit_now"], 6.44)
+        self.assertEqual(self.row["width"], 5.0)
+        self.assertEqual(self.row["quote_status"], "unreliable")
+        self.assertIn("above the spread width", self.row["quote_warning"])
+        self.assertIsNone(self.row["unrealized_pl"])
+        self.assertFalse(self.row["unrealized_pl_valid"])
+        self.assertIsNone(self.row["pct_of_max_profit"])
+        self.assertNotIn("more", self.row["reason"])
+        self.assertEqual(self.performance["unrealized"], 0.0)  # not summed into the tab's total
+        self.assertEqual(self.performance["unrealized_unpriced_count"], 1)
+
+    def test_contractual_figures_still_show(self):
+        self.assertEqual(self.row["max_loss_open"], 1230.0)  # (5.00 - 0.90) x 100 x 3
+        self.assertEqual(self.row["max_loss"], 1230.0)
+        self.assertEqual(self.row["credit"], 0.9)
+        self.assertEqual(self.row["target_debit"], 0.45)
+        self.assertEqual(self.row["loss_trigger"], 1.8)
+        self.assertEqual(self.row["breakeven"], 659.10)
+
+    def test_dates_follow_the_configured_time_exit(self):
+        self.assertEqual(self.row["dte"], 8)
+        self.assertEqual(self.row["time_exit_date"], "2026-11-09")  # Nov 30 - 21 days, already past
+
+    def test_every_applicable_condition_is_listed(self):
+        codes = [c["code"] for c in self.row["conditions"]]
+        self.assertEqual(codes, ["loss_trigger", "time_exit", "strike_breached", "high_delta", "quote_unreliable"])
+        self.assertGreaterEqual(self.row["short_delta"], 99.0)  # deep in the money: delta about 1.00
+        time_exit = next(c for c in self.row["conditions"] if c["code"] == "time_exit")
+        self.assertIn("Nov 9, 2026 has passed", time_exit["label"])
+        for condition in self.row["conditions"]:
+            self.assertNotIn("—", condition["label"])
+            self.assertNotIn("−", condition["label"])
+
+
 if __name__ == "__main__":
     unittest.main()

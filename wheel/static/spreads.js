@@ -25,7 +25,7 @@
   // Must match API_VERSION in wheel/creditspreads.py. Static files are read
   // from disk on every request but the server only loads new Python code when
   // restarted, so a mismatch means the page is newer than the running server.
-  const SPREADS_API_VERSION = 4;
+  const SPREADS_API_VERSION = 5;
   // Candidate rows shown per ticker before "Show all".
   const SPREADS_ROWS_SHOWN = 12;
 
@@ -474,106 +474,257 @@
 
   /* ------------------------------------------------------------ open spreads */
 
+  /*
+   * One compact card per open spread: header (identity, action, quote
+   * status), the three numbers that matter most (unrealized P/L, close now,
+   * max loss), the exit plan, every triggered condition, then collapsible
+   * position details and trades. Every figure, condition and status comes
+   * from the server (creditspreads.guidance_payload); these functions only
+   * place and word them.
+   */
+
   function actionKind(action) {
     return { close: 'close', review: 'review', hold: 'ok', unverified: 'unknown' }[action] || 'unknown';
+  }
+
+  // Quote status in words: it never relies on colour alone.
+  const QUOTE_STATUS_TEXT = {
+    valid: 'Quote OK',
+    stale: 'Quote not current',
+    missing: 'No quote',
+    unreliable: 'Quote unreliable',
+  };
+  const SEVERITY_TEXT = { alert: 'Alert', warning: 'Check', info: 'Note', good: 'Rule met' };
+
+  const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+
+  /** A label over a value, with an optional small line and tooltip. */
+  function metric(label, value, { sub, title, valueClass, className } = {}) {
+    const node = el('div', { class: ['spread-metric', className].filter(Boolean).join(' ') });
+    node.appendChild(el('span', { class: 'spread-metric-label' }, label));
+    const valueNode = el('strong', { class: valueClass || null }, value);
+    setFormula(valueNode, title);
+    node.appendChild(valueNode);
+    if (sub instanceof Node) {
+      sub.classList.add('spread-metric-sub');
+      node.appendChild(sub);
+    } else if (sub) {
+      node.appendChild(el('span', { class: 'spread-metric-sub' }, sub));
+    }
+    return node;
+  }
+
+  function renderSpreadHeader(r, combined) {
+    const header = el('div', { class: 'spread-header' });
+    const identity = el('div', { class: 'spread-identity' });
+    const kind = r.strategy === 'BULL_PUT' ? 'put' : 'call';
+    const title = el('strong', { class: 'spread-title' }, `${r.ticker} ${strikes(r)} ${kind}`);
+    setFormula(title, r.trades_tip);
+    identity.appendChild(title);
+    identity.appendChild(el('span', { class: 'spread-sub' },
+      [r.strategy_label, plural(r.contracts_open, 'contract'), ...(combined && r.account_label ? [r.account_label] : [])].join(' · ')));
+    identity.appendChild(el('span', { class: 'spread-sub' }, `Expires ${shortDate(r.expiry)} · ${r.dte} DTE`));
+    header.appendChild(identity);
+
+    const action = el('div', { class: 'spread-action' });
+    action.appendChild(statusBadge(r.action_label, actionKind(r.action)));
+    const quote = el('span', { class: `spread-quote-status q-${r.quote_status}` }, QUOTE_STATUS_TEXT[r.quote_status] || r.quote_status);
+    setFormula(quote, formula([
+      `Closing quote: ${QUOTE_STATUS_TEXT[r.quote_status] || r.quote_status}`,
+      ...(r.quote_warning ? [`  ${r.quote_warning}`] : []),
+      ...(r.quote ? [`  ${r.quote.label}.`] : []),
+    ]));
+    action.appendChild(quote);
+    header.appendChild(action);
+    return header;
+  }
+
+  function unrealizedMetric(r) {
+    if (!r.unrealized_pl_valid) {
+      const word = r.quote_status === 'unreliable' ? 'Unverified' : 'Unavailable';
+      return metric('Unrealized P/L', word, {
+        sub: r.quote_status === 'unreliable' ? 'Quote failed checks' : 'No usable quote',
+        valueClass: 'muted',
+        className: 'is-pl',
+        title: formula([
+          'Unrealized P/L = (credit - close now) × 100 × contracts',
+          `  Not shown: ${r.quote_warning || 'no usable closing quote'}`,
+          '  Max loss and your exit levels below do not depend on the quote.',
+        ]),
+      });
+    }
+    return metric('Unrealized P/L', usd(r.unrealized_pl), {
+      sub: r.pct_of_max_profit === null ? null : `${pct(r.pct_of_max_profit, 0)} of max profit`,
+      valueClass: signClass(r.unrealized_pl),
+      className: 'is-pl',
+      title: formula([
+        'Unrealized P/L = (credit - close now) × 100 × contracts',
+        `= (${usd(r.credit)} - ${usd(r.closing_debit_now)}) × 100 × ${r.contracts_open}`,
+        `= ${usd(r.unrealized_pl)}`,
+        '  Before closing fees.',
+        ...(r.quote ? [`  ${r.quote.label}.`] : []),
+      ]),
+    });
+  }
+
+  function renderPrimaryMetrics(r) {
+    const row = el('div', { class: 'spread-primary-metrics' });
+    row.appendChild(unrealizedMetric(r));
+    row.appendChild(metric('Close now', usd(r.closing_debit_now), {
+      sub: r.closing_debit_now === null ? 'Per share' : `Per share · ${QUOTE_STATUS_TEXT[r.quote_status] || r.quote_status}`,
+      valueClass: r.quote_status === 'unreliable' ? 'warn' : null,
+      title: r.tip,
+    }));
+    // Only the figures are coloured (loss red, profit green); labels stay neutral.
+    const maxProfitLine = el('span', {}, 'Max profit ');
+    maxProfitLine.appendChild(el('span', { class: 'pos' }, usd(r.max_profit_open)));
+    row.appendChild(metric('Max loss', usd(r.max_loss_open), {
+      sub: maxProfitLine,
+      valueClass: 'neg',
+      title: formula([
+        'Max loss = (width - credit) × 100 × contracts open',
+        `= (${usd(r.width)} - ${usd(r.credit)}) × 100 × ${r.contracts_open}`,
+        `= ${usd(r.max_loss_open)}`,
+        '  Before fees. Fixed by the strikes, so it never depends on a quote.',
+        '',
+        'Max profit = credit × 100 × contracts open',
+        `= ${usd(r.credit)} × 100 × ${r.contracts_open}`,
+        `= ${usd(r.max_profit_open)}`,
+      ]),
+    }));
+    return row;
+  }
+
+  function renderExitPlan(r, settings) {
+    const plan = el('div', { class: 'spread-exit-plan' });
+    const rule = (key, text) => (settings && settings[key] !== null && settings[key] !== undefined ? text(settings[key]) : null);
+    plan.appendChild(metric('Profit target', usd(r.target_debit), {
+      sub: [rule('profit_target_pct', (v) => `${v}% target`), `Profit ${usd(r.target_profit)}`].filter(Boolean).join(' · '),
+      title: r.tip,
+    }));
+    plan.appendChild(metric('Loss trigger', usd(r.loss_trigger), {
+      sub: [rule('loss_multiple', (v) => `${v}× credit`), `Loss ${usd(r.loss_at_trigger)}`].filter(Boolean).join(' · '),
+      title: formula([
+        `Profit at target: ${usd(r.target_profit)} before fees`,
+        `Loss at trigger: ${usd(r.loss_at_trigger)} before fees`,
+      ]),
+    }));
+    plan.appendChild(metric('Time exit', shortDate(r.time_exit_date), {
+      sub: rule('time_exit_dte', (v) => `${v} DTE rule`),
+    }));
+    return plan;
+  }
+
+  function renderTriggeredConditions(r) {
+    const conditions = r.conditions || [];
+    if (!conditions.length) return null;
+    const box = el('div', { class: 'spread-warnings' });
+    const list = el('ul');
+    for (const c of conditions) {
+      const item = el('li', { class: `sev-${c.severity}` });
+      item.appendChild(el('span', { class: 'spread-sev' }, SEVERITY_TEXT[c.severity] || c.severity));
+      item.appendChild(document.createTextNode(c.label));
+      list.appendChild(item);
+    }
+    box.appendChild(list);
+    return box;
+  }
+
+  function renderPositionDetails(r, combined) {
+    const details = el('section', { class: 'spread-details' });
+    details.appendChild(el('div', { class: 'spread-section-title' }, 'Position details'));
+    const grid = el('dl', { class: 'spread-details-grid' });
+    const distance = r.distance_to_short_pct;
+    const rows = [
+      ['Original credit', usd(r.credit), 'What you sold the spread for, per share, before fees.'],
+      ['Net collected', usd(r.net_premium_collected), r.net_collected_tip],
+      ['Breakeven', usd(r.breakeven), r.breakeven_tip],
+      ['Stock price', r.spot === null ? '—' : usd(r.spot)],
+      [
+        'Distance to short strike',
+        distance === null ? '—' : distance >= 0 ? `${pct(distance)} away` : `Past short by ${pct(-distance)}`,
+        'Distance from the price to the short strike, as % of price.',
+        distance !== null && distance < 0 ? 'neg' : '',
+      ],
+      ['Short delta', r.short_delta === null ? '—' : r.short_delta.toFixed(1), 'In delta points: 18.0 = 0.18. Black-Scholes from the chain\'s implied volatility.'],
+      ['Spread width', usd(r.width)],
+      ['Contracts open', String(r.contracts_open)],
+      ...(r.contracts !== r.contracts_open ? [
+        ['Contracts opened', String(r.contracts)],
+        ['Max profit / loss at open', `${usd(r.max_profit)} / ${usd(r.max_loss)}`, 'For every contract opened, before any partial close.'],
+      ] : []),
+      ...(combined && r.account_label ? [['Account', r.account_label]] : []),
+      ['Opened', shortDate(r.open_date)],
+      ['Expires', `${shortDate(r.expiry)} · ${r.dte} DTE`],
+      ['Midpoint close (estimate)', usd(r.closing_debit_mid), 'Short mid - long mid. You may fill between this and Close now.'],
+      ...(r.short_quote ? [[`Short ${r.short_strike} bid / ask`, `${usd(r.short_quote.bid)} / ${usd(r.short_quote.ask)}`]] : []),
+      ...(r.long_quote ? [[`Long ${r.long_strike} bid / ask`, `${usd(r.long_quote.bid)} / ${usd(r.long_quote.ask)}`]] : []),
+      ...(r.quote ? [['Quote time', r.quote.label]] : []),
+    ];
+    for (const [label, value, title, valueClass] of rows) {
+      const item = el('div');
+      item.appendChild(el('dt', {}, label));
+      const dd = el('dd', { class: valueClass || null }, value);
+      setFormula(dd, title);
+      item.appendChild(dd);
+      grid.appendChild(item);
+    }
+    details.appendChild(grid);
+    return details;
+  }
+
+  /** The broker fills behind one spread, straight from the ledger. */
+  function renderTradeHistory(r, combined) {
+    const details = el('section', { class: 'spread-trades' });
+    details.appendChild(el('div', { class: 'spread-section-title' }, `Trades (${plural(r.trades.length, 'fill')})`));
+    const head = ['Date', ...(combined ? ['Account'] : []), 'Spread', 'Action', 'Contract', 'Price', 'Net cash', 'Fees'];
+    const body = r.trades.map((t) => [
+      shortDate(t.date),
+      ...(combined ? [r.account_label] : []),
+      `${r.ticker} ${strikes(r)} ${r.strategy_label.toLowerCase()}`,
+      t.action,
+      t.description,
+      t.price === null ? '—' : usd(t.price),
+      { text: usd(t.net_cash), class: signClass(t.net_cash) },
+      usd(t.fees),
+    ]);
+    const tradesTable = table(head, body, 'spread-trades-table');
+    // Each cell names its column, so a phone can stack a fill as label/value
+    // pairs instead of squeezing eight columns into one line.
+    tradesTable.querySelectorAll('tbody tr').forEach((tr) => {
+      [...tr.children].forEach((td, index) => td.setAttribute('data-label', head[index]));
+    });
+    details.appendChild(tradesTable);
+    return details;
+  }
+
+  function renderSpreadCard(r, combined, settings) {
+    const card = el('article', { class: 'open-spread-card', 'data-spread-id': r.spread_id });
+    card.appendChild(renderSpreadHeader(r, combined));
+    card.appendChild(el('p', { class: 'spread-reason' }, r.reason));
+    card.appendChild(renderPrimaryMetrics(r));
+    card.appendChild(renderExitPlan(r, settings));
+    const conditions = renderTriggeredConditions(r);
+    if (conditions) card.appendChild(conditions);
+    card.appendChild(renderPositionDetails(r, combined));
+    card.appendChild(renderTradeHistory(r, combined));
+    return card;
   }
 
   function renderOpen(data) {
     const host = $('spreads-open');
     clear(host);
-    const rows = data.open_spreads;
+    const rows = data.open_spreads || [];
     if (!rows.length) {
       host.appendChild(el('p', { class: 'hint' }, 'No open credit spreads in the loaded history.'));
       return;
     }
     const combined = rows.some((r) => r.account_label);
-    // Paired values share a column (second line in smaller type) and the
-    // reason sits on its own line under each spread, so the table fits the
-    // page without a horizontal scroll.
-    const head = [
-      'Spread', 'Expires', 'Action', 'Credit', 'Net collected', 'Breakeven', 'Price', 'Close now',
-      'Unrealized P/L', 'Target / loss trigger', 'Time exit', 'Max profit / loss', 'Short delta',
-    ];
-    const body = rows.map((r) => {
-      const distance = r.distance_to_short_pct;
-      const distanceText =
-        distance === null ? null : distance >= 0 ? `${pct(distance)} from short` : `Past short by ${pct(-distance)}`;
-      const spreadSub = [
-        r.strategy_label,
-        `${r.contracts_open} contract${r.contracts_open === 1 ? '' : 's'}`,
-        ...(combined ? [r.account_label] : []),
-      ].join(', ');
-      return {
-        cells: [
-          { text: `${r.ticker} ${strikes(r)}`, sub: spreadSub, title: r.trades_tip },
-          { text: shortDate(r.expiry), sub: `${r.dte} DTE, opened ${shortDate(r.open_date)}` },
-          statusBadge(r.action_label, actionKind(r.action)),
-          usd(r.credit),
-          { text: usd(r.net_premium_collected), title: r.net_collected_tip },
-          { text: usd(r.breakeven), title: r.breakeven_tip },
-          {
-            text: r.spot === null ? '—' : usd(r.spot),
-            sub: distanceText || undefined,
-            class: distance !== null && distance < 0 ? 'neg' : '',
-            title: 'Distance from the price to the short strike, as % of price.',
-          },
-          { text: usd(r.closing_debit_now), title: r.tip },
-          {
-            text: usd(r.unrealized_pl),
-            sub: r.pct_of_max_profit === null ? undefined : `${pct(r.pct_of_max_profit, 0)} of max`,
-            class: signClass(r.unrealized_pl),
-            title: r.unrealized_pl === null ? null : formula([
-              'Unrealized P/L = (credit - close now) × 100 × contracts',
-              `= (${usd(r.credit)} - ${usd(r.closing_debit_now)}) × 100 × ${r.contracts_open}`,
-              `= ${usd(r.unrealized_pl)}`,
-              '  Before closing fees.',
-              ...(r.quote ? [`  ${r.quote.label}.`] : []),
-            ]),
-          },
-          {
-            text: `Target ${usd(r.target_debit)}`,
-            sub: `Loss ${usd(r.loss_trigger)}`,
-            title: formula([
-              `Profit at target: ${usd(r.target_profit)} before fees`,
-              `Loss at trigger: ${usd(r.loss_at_trigger)} before fees`,
-            ]),
-          },
-          shortDate(r.time_exit_date),
-          { text: usd(r.max_profit), sub: usd(r.max_loss) },
-          r.short_delta === null ? '—' : r.short_delta.toFixed(1),
-        ],
-        detail: [r.reason, ...r.flags.filter((f) => !r.reason.includes(f))].join(' '),
-      };
-    });
-    host.appendChild(table(head, body));
-    host.appendChild(tradesTable(rows, combined));
-  }
-
-  /** The broker fills behind each listed spread, straight from the ledger. */
-  function tradesTable(rows, combined) {
-    const wrap = el('div', { class: 'card-subsection' });
-    const header = el('header');
-    header.appendChild(el('h3', {}, 'Trades'));
-    wrap.appendChild(header);
-    const body = [];
-    for (const r of rows) {
-      for (const t of r.trades) {
-        body.push([
-          shortDate(t.date),
-          ...(combined ? [r.account_label] : []),
-          `${r.ticker} ${strikes(r)} ${r.strategy_label.toLowerCase()}`,
-          t.action,
-          t.description,
-          t.price === null ? '—' : usd(t.price),
-          { text: usd(t.net_cash), class: signClass(t.net_cash) },
-          usd(t.fees),
-        ]);
-      }
-    }
-    const head = ['Date', ...(combined ? ['Account'] : []), 'Spread', 'Action', 'Contract', 'Price', 'Net cash', 'Fees'];
-    wrap.appendChild(table(head, body));
-    wrap.appendChild(el('p', { class: 'hint' }, 'Net cash is the broker amount after commission and fees; money received is positive, money paid negative.'));
-    return wrap;
+    const list = el('div', { class: 'open-spread-list' });
+    // The server sends them sorted by expiration, ticker, then short strike.
+    for (const r of rows) list.appendChild(renderSpreadCard(r, combined, data.settings));
+    host.appendChild(list);
+    host.appendChild(el('p', { class: 'hint' }, 'Trades: net cash is the broker amount after commission and fees; money received is positive, money paid negative.'));
   }
 
   /* ------------------------------------------------------------ recommendations */
@@ -650,8 +801,8 @@
       formula(['Net realized P/L = gross realized - fees', `= ${usd(p.realized_gross)} - ${usd(p.realized_fees)}`, `= ${usd(p.realized_net)}`]),
       [['Gross', usd(p.realized_gross)], ['Fees', usd(p.realized_fees)]], signClass(p.realized_net)));
     tiles.appendChild(perfTile('Unrealized P/L', usd(p.unrealized),
-      formula(['Unrealized P/L = (credit - close now) × 100 × contracts, open spreads', '  Before closing fees.']),
-      [['Open spreads', p.open_count], ...(p.unrealized_unpriced_count ? [['Without a quote', p.unrealized_unpriced_count]] : [])],
+      formula(['Unrealized P/L = (credit - close now) × 100 × contracts, open spreads', '  Before closing fees.', '  Spreads without a usable closing quote are left out.']),
+      [['Open spreads', p.open_count], ...(p.unrealized_unpriced_count ? [['Without a usable quote', p.unrealized_unpriced_count]] : [])],
       signClass(p.unrealized)));
     tiles.appendChild(perfTile('Win rate', pct(p.win_rate_pct),
       formula([
@@ -748,5 +899,7 @@
   global.loadSpreads = loadSpreads;
   global.checkSpreadFromScanner = checkSpreadFromScanner;
   global.renderSpreads = renderSpreads;
+  // Exposed so the card can be rendered on its own in tests/test_open_spreads_card.py.
+  global.renderOpenSpreads = renderOpen;
   global.sanitizeSpreadSettings = sanitizeSpreadSettings;
 })(window);

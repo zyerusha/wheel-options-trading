@@ -551,7 +551,7 @@ def looks_like_multi_account_export(path: str) -> bool:
     'Account Number' columns the single-account 'History_for_Account_*.csv'
     export never has.
 
-    Not supported yet (see ``docs/DESIGN.md``, "Account folders"): its other
+    Not supported yet (see ``docs/ingest.md``, "File kinds and modules"): its other
     column names don't match this parser's expected header either (``Amount``
     vs. ``Amount ($)``, ``Price`` vs. ``Price ($)``, etc.), so importing it as
     an ordinary export would silently zero out every dollar amount rather

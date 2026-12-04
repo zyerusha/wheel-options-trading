@@ -31,6 +31,20 @@ NOW = datetime(2026, 11, 2, 16, 0, tzinfo=timezone.utc)
 EXPIRY = TODAY + timedelta(days=35)
 SPOT = 100.0
 FRESH = cs.QuoteTiming(NOW, NOW)
+
+
+# Looser hard filters than the defaults, which these fair-priced fixture chains
+# were built for: their spreads pay 8-20% on risk at 0.10-0.20 delta. Tests of
+# other rules use them so a default filter doesn't reject the spread first; the
+# real defaults have their own tests (TestSettings, TestDefaultFilters).
+FIXTURE_FILTERS = {"min_pop_pct": 60.0, "min_ror_pct": 8.0, "delta_min": 0.10, "min_credit_width_pct": 0.0}
+
+
+def scanner_settings(**fields):
+    return sc.ScannerSettings(**{**FIXTURE_FILTERS, **fields})
+
+
+FIXTURE_SETTINGS = scanner_settings()
 DEFAULTS = sc.ScannerSettings()
 NO_EXPOSURE = sc.Exposure(None, "", 0.0, {}, {}, {})
 QUIET_MARKET = sc.MarketConditions(True, True, 15.0, False, {"Information Technology": True})
@@ -78,11 +92,11 @@ def rising_bars(days=260, start=70.0, step=0.12):
     ]
 
 
-def score(raw, u=None, *, technicals=None, market=QUIET_MARKET, exposure=NO_EXPOSURE, settings=DEFAULTS, now=NOW):
+def score(raw, u=None, *, technicals=None, market=QUIET_MARKET, exposure=NO_EXPOSURE, settings=FIXTURE_SETTINGS, now=NOW):
     return sc.score_spread(raw, u or stock(), technicals=technicals, market=market, exposure=exposure, settings=settings, today=TODAY, now=now)
 
 
-def rank(spreads, underlyings=None, *, technicals=None, exposure=NO_EXPOSURE, settings=DEFAULTS, market=QUIET_MARKET):
+def rank(spreads, underlyings=None, *, technicals=None, exposure=NO_EXPOSURE, settings=FIXTURE_SETTINGS, market=QUIET_MARKET):
     return sc.rank_opportunities(
         spreads, underlyings=underlyings or {"ABC": stock()}, technicals=technicals or {}, market=market,
         exposure=exposure, settings=settings, today=TODAY, now=NOW,
@@ -180,9 +194,45 @@ class TestUniverse(unittest.TestCase):
 
 class TestSettings(unittest.TestCase):
     def test_defaults_match_the_request(self):
-        self.assertEqual((DEFAULTS.dte_min, DEFAULTS.dte_max, DEFAULTS.dte_pref_min, DEFAULTS.dte_pref_max), (25, 60, 30, 45))
-        self.assertEqual((DEFAULTS.delta_min, DEFAULTS.delta_max), (0.10, 0.25))
-        self.assertEqual(DEFAULTS.top_n, 10)
+        d = DEFAULTS
+        # Trade selection (hard filters)
+        self.assertEqual((d.strategy, d.asset_class), (sc.BOTH, sc.BOTH))
+        self.assertEqual((d.min_pop_pct, d.min_ror_pct, d.min_credit_width_pct), (70.0, 20.0, 25.0))
+        self.assertEqual((d.delta_min, d.delta_max), (0.15, 0.25))
+        self.assertEqual((d.dte_min, d.dte_max), (7, 60))
+        self.assertEqual((d.min_annualized_ror_pct, d.min_credit, d.max_width), (50.0, 0.20, 20.0))
+        self.assertEqual((d.min_liquidity, d.min_open_interest, d.min_score), (30.0, 50, 45.0))
+        self.assertEqual(d.earnings_policy, sc.EARNINGS_PENALIZE)
+        # Ranking and presentation
+        self.assertEqual((d.top_n, d.max_per_ticker, d.max_per_sector), (10, 1, 3))
+        self.assertEqual((d.dte_pref_min, d.dte_pref_max), (30, 45))
+        # Account risk limits
+        self.assertEqual((d.max_trade_pct, d.max_total_pct, d.max_ticker_pct, d.max_sector_pct), (2.0, 20.0, 5.0, 10.0))
+        # Scan universe
+        self.assertEqual((d.min_price, d.max_price, d.min_market_cap_b, d.min_avg_volume_m), (20.0, 500.0, 1.0, 1.0))
+        self.assertEqual((d.max_stocks, d.max_expirations), (60, 3))
+        self.assertEqual(d.etfs, ("SPY", "QQQ", "IWM", "IVV", "DIA", "XLK", "XLF", "XLV", "XLE", "XLI", "XLY", "XLP", "XLU", "XLB", "XLRE", "XLC"))
+
+    def test_page_shows_the_defaults_in_page_units(self):
+        shown = DEFAULTS.as_dict()
+        self.assertEqual((shown["min_pop"], shown["min_ror"], shown["min_credit_width"]), (70.0, 20.0, 25.0))
+        self.assertEqual((shown["delta_min"], shown["delta_max"]), (15.0, 25.0))
+        self.assertEqual((shown["dte_min"], shown["dte_max"]), (7, 60))
+
+    def test_saved_preferences_are_kept_and_the_rest_use_new_defaults(self):
+        # The page saves only what the reader changed and sends it with every request.
+        saved = {"min_pop": ["65"], "min_credit_width": ["10"], "delta_min": ["12"], "dte_min": ["20"]}
+        settings, warnings = sc.ScannerSettings.from_query(saved)
+        self.assertEqual(warnings, [])
+        self.assertEqual((settings.min_pop_pct, settings.min_credit_width_pct, settings.dte_min), (65.0, 10.0, 20))
+        self.assertAlmostEqual(settings.delta_min, 0.12)
+        self.assertEqual(settings.min_ror_pct, 20.0, "a setting the reader never changed takes the new default")
+
+    def test_reset_to_defaults_gives_the_new_defaults(self):
+        # Reset clears every saved value, so the request carries none.
+        settings, warnings = sc.ScannerSettings.from_query({})
+        self.assertEqual(warnings, [])
+        self.assertEqual(settings, DEFAULTS)
 
     def test_query_round_trip(self):
         settings, warnings = sc.ScannerSettings.from_query({"delta_max": ["30"], "min_pop": ["70"], "strategy": ["BULL_PUT"], "etfs": ["spy, qqq"]})
@@ -203,7 +253,7 @@ class TestSettings(unittest.TestCase):
 
     def test_backwards_ranges_fall_back(self):
         settings, warnings = sc.ScannerSettings.from_query({"dte_min": ["50"], "dte_max": ["40"]})
-        self.assertEqual((settings.dte_min, settings.dte_max), (25, 60))
+        self.assertEqual((settings.dte_min, settings.dte_max), (7, 60))
         self.assertTrue(warnings)
 
     def test_only_download_settings_change_the_scan_key(self):
@@ -215,7 +265,7 @@ class TestSettings(unittest.TestCase):
 
 class TestStockScreen(unittest.TestCase):
     def test_a_good_stock_passes(self):
-        self.assertIsNone(sc.screen_underlying(stock(), DEFAULTS, TODAY))
+        self.assertIsNone(sc.screen_underlying(stock(), FIXTURE_SETTINGS, TODAY))
 
     def test_hard_exclusions(self):
         for fields, expected in (
@@ -228,20 +278,20 @@ class TestStockScreen(unittest.TestCase):
             (dict(avg_volume_m=0.1), "Average volume under"),
             (dict(excluded_kind="leveraged ETF"), "Excluded fund type"),
         ):
-            self.assertIn(expected, sc.screen_underlying(stock(**fields), DEFAULTS, TODAY))
+            self.assertIn(expected, sc.screen_underlying(stock(**fields), FIXTURE_SETTINGS, TODAY))
 
     def test_unprofitable_and_missing_earnings_are_preferences_not_exclusions(self):
-        self.assertIsNone(sc.screen_underlying(stock(eps_ttm=-2.0), DEFAULTS, TODAY))
-        self.assertIsNone(sc.screen_underlying(stock(eps_ttm=None, earnings_date=None), DEFAULTS, TODAY))
+        self.assertIsNone(sc.screen_underlying(stock(eps_ttm=-2.0), FIXTURE_SETTINGS, TODAY))
+        self.assertIsNone(sc.screen_underlying(stock(eps_ttm=None, earnings_date=None), FIXTURE_SETTINGS, TODAY))
 
     def test_etfs_have_their_own_rules(self):
         etf = stock("SPY", is_etf=True, price=735.0, market_cap_b=None, earnings_date=None, eps_ttm=None)
-        self.assertIsNone(sc.screen_underlying(etf, DEFAULTS, TODAY), "no price ceiling, market cap or earnings on an ETF")
-        self.assertIn("Average volume", sc.screen_underlying(stock("TINY", is_etf=True, avg_volume_m=0.1), DEFAULTS, TODAY))
+        self.assertIsNone(sc.screen_underlying(etf, FIXTURE_SETTINGS, TODAY), "no price ceiling, market cap or earnings on an ETF")
+        self.assertIn("Average volume", sc.screen_underlying(stock("TINY", is_etf=True, avg_volume_m=0.1), FIXTURE_SETTINGS, TODAY))
 
     def test_earnings_rule_can_be_made_hard(self):
         soon = stock(earnings_date=TODAY + timedelta(days=5))
-        self.assertIsNone(sc.screen_underlying(soon, DEFAULTS, TODAY))
+        self.assertIsNone(sc.screen_underlying(soon, FIXTURE_SETTINGS, TODAY))
         strict, _ = sc.ScannerSettings.from_query({"earnings_policy": [sc.EARNINGS_EXCLUDE]})
         self.assertIn("Earnings", sc.screen_underlying(soon, strict, TODAY))
 
@@ -262,9 +312,13 @@ class TestStockScreen(unittest.TestCase):
         self.assertEqual(picked, [30, 37, 44])
 
     def test_expirations_fall_back_inside_the_hard_window_only(self):
-        listed = [TODAY + timedelta(days=d) for d in (7, 26, 90)]
+        listed = [TODAY + timedelta(days=d) for d in (5, 26, 90)]
         self.assertEqual([(d - TODAY).days for d in sc.pick_expirations(listed, TODAY, DEFAULTS)], [26])
-        self.assertEqual(sc.pick_expirations([TODAY + timedelta(days=7)], TODAY, DEFAULTS), [])
+        self.assertEqual(sc.pick_expirations([TODAY + timedelta(days=5)], TODAY, DEFAULTS), [])
+
+    def test_short_dte_is_downloaded_when_the_preferred_window_has_room(self):
+        listed = [TODAY + timedelta(days=d) for d in (7, 35, 90)]
+        self.assertEqual([(d - TODAY).days for d in sc.pick_expirations(listed, TODAY, DEFAULTS)], [7, 35])
 
 
 class TestUnderlyingFromQuote(unittest.TestCase):
@@ -505,7 +559,7 @@ class TestScoring(unittest.TestCase):
         raw = raw_spread()
         losing = score(raw, stock(eps_ttm=-1.0))
         self.assertTrue(any(p.label == "Not profitable" for p in losing.penalties))
-        self.assertIsNone(sc.hard_filter_failure(raw, stock(eps_ttm=-1.0), DEFAULTS, TODAY))
+        self.assertIsNone(sc.hard_filter_failure(raw, stock(eps_ttm=-1.0), FIXTURE_SETTINGS, TODAY))
 
     def test_stale_quotes_are_held_at_watch(self):
         raw = raw_spread()
@@ -584,7 +638,7 @@ class TestTechnicals(unittest.TestCase):
 
     def test_being_under_a_moving_average_never_rejects(self):
         raw = raw_spread()
-        self.assertIsNone(sc.hard_filter_failure(raw, stock(), DEFAULTS, TODAY))
+        self.assertIsNone(sc.hard_filter_failure(raw, stock(), FIXTURE_SETTINGS, TODAY))
         scored = score(raw, technicals=self.tech(ma20=130.0, ma50=130.0, ma200=130.0))
         self.assertNotEqual(scored.rating, sc.REJECTED)
 
@@ -614,7 +668,7 @@ class TestTechnicals(unittest.TestCase):
 class TestRanking(unittest.TestCase):
     def test_filters_can_be_tightened_without_new_data(self):
         spreads, _ = build(put_chain())
-        settings, _ = sc.ScannerSettings.from_query({"min_pop": ["99"]})
+        settings, _ = sc.ScannerSettings.from_query({"min_pop": ["99"], "min_credit_width": ["0"]})
         view = rank(spreads, settings=settings)
         self.assertEqual(view.top, ())
         self.assertTrue(any("Chance of profit under 99" in r for r, _ in view.reject_counts))
@@ -632,17 +686,18 @@ class TestRanking(unittest.TestCase):
             ({"min_oi": ["100000"]}, "Open interest under"),
             ({"dte_min": ["100"], "dte_max": ["120"]}, "DTE outside"),
         ):
-            settings, warnings = sc.ScannerSettings.from_query(query)
+            loose = {"min_credit_width": ["0"], "min_pop": ["60"], "min_ror": ["8"], "delta_min": ["10"]}
+            settings, warnings = sc.ScannerSettings.from_query({**loose, **query})
             self.assertEqual(warnings, [], query)
             self.assertIn(expected, sc.hard_filter_failure(raw, stock(), settings, TODAY), query)
 
     def test_missing_open_interest_fails_the_hard_rule(self):
         raw = raw_spread(put_chain(open_interest=None))
-        self.assertIn("Open interest", sc.hard_filter_failure(raw, stock(), DEFAULTS, TODAY))
+        self.assertIn("Open interest", sc.hard_filter_failure(raw, stock(), FIXTURE_SETTINGS, TODAY))
 
     def test_one_width_is_kept_per_short_strike_and_none_scores_clearly_better(self):
         spreads, _ = build(put_chain())
-        settings = sc.ScannerSettings(max_per_ticker=10, top_n=50)
+        settings = scanner_settings(max_per_ticker=10, top_n=50)
         view = rank(spreads, settings=settings)
         keys = [(s.raw.expiry, s.raw.strategy, s.raw.short.strike) for s in view.top]
         self.assertEqual(len(keys), len(set(keys)))
@@ -684,25 +739,25 @@ class TestRanking(unittest.TestCase):
 
     def test_list_is_limited_per_ticker_and_per_sector(self):
         spreads, underlyings = self._two_ticker_setup()
-        settings = sc.ScannerSettings(max_per_ticker=1, max_per_sector=1)
+        settings = scanner_settings(max_per_ticker=1, max_per_sector=1)
         view = rank(spreads, underlyings, settings=settings)
         self.assertEqual(sorted(s.raw.ticker for s in view.top), ["AAA", "CCC"])
         self.assertTrue(any("Energy already has 1" in reason for _, reason in view.also_considered))
 
     def test_top_n_is_respected_with_ten_by_default(self):
         spreads, underlyings = self._two_ticker_setup()
-        view = rank(spreads, underlyings, settings=sc.ScannerSettings(top_n=1))
+        view = rank(spreads, underlyings, settings=scanner_settings(top_n=1))
         self.assertEqual(len(view.top), 1)
 
     def test_list_warning_when_a_sector_repeats(self):
         spreads, underlyings = self._two_ticker_setup()
-        view = rank(spreads, underlyings, settings=sc.ScannerSettings(max_per_sector=5))
-        warnings = sc.apply_diversification_warnings(view.top, DEFAULTS)
+        view = rank(spreads, underlyings, settings=scanner_settings(max_per_sector=5))
+        warnings = sc.apply_diversification_warnings(view.top, FIXTURE_SETTINGS)
         self.assertTrue(any("Energy" in text for texts in warnings.values() for text in texts))
 
     def test_rejected_view_is_never_empty_of_reasons(self):
         spreads, _ = build(put_chain())
-        view = rank(spreads, settings=sc.ScannerSettings(min_score=100.0))
+        view = rank(spreads, settings=scanner_settings(min_score=100.0))
         self.assertEqual(view.top, ())
         self.assertTrue(view.reject_counts)
         self.assertTrue(view.rejected_examples)
@@ -722,18 +777,18 @@ class TestPortfolio(unittest.TestCase):
 
     def test_each_limit_warns_without_excluding(self):
         raw = raw_spread()
-        settings = sc.ScannerSettings(max_trade_pct=0.01, max_total_pct=0.01, max_ticker_pct=0.01, max_sector_pct=0.01)
+        settings = scanner_settings(max_trade_pct=0.01, max_total_pct=0.01, max_ticker_pct=0.01, max_sector_pct=0.01)
         scored = score(raw, exposure=self.exposure(), settings=settings)
         labels = [p.label for p in scored.penalties]
         self.assertIn("Over the per-trade limit", labels)
         self.assertIn("Over the ticker limit", labels)
         self.assertIn("Over the Information Technology limit", labels)
         self.assertIn("Over the total limit", labels)
-        view = rank([raw], exposure=self.exposure(), settings=sc.ScannerSettings(max_trade_pct=0.01, min_score=0.0))
+        view = rank([raw], exposure=self.exposure(), settings=scanner_settings(max_trade_pct=0.01, min_score=0.0))
         self.assertEqual(len(view.top), 1, "limits warn, they never hide a trade")
 
     def test_no_account_value_means_no_limit_checks(self):
-        scored = score(raw_spread(), exposure=self.exposure(account_value=None), settings=sc.ScannerSettings(max_trade_pct=0.01))
+        scored = score(raw_spread(), exposure=self.exposure(account_value=None), settings=scanner_settings(max_trade_pct=0.01))
         self.assertFalse([p for p in scored.penalties if "limit" in p.label])
 
     def test_correlated_open_position_warns(self):
@@ -795,7 +850,7 @@ class TestExplanations(unittest.TestCase):
         raw = raw_spread()
         tech = sc.analyze_technicals("ABC", rising_bars())
         scored = score(raw, technicals=tech)
-        row = sc.opportunity_payload(scored, 1, technicals=tech, settings=DEFAULTS, management=cs.SpreadSettings(), account_value=100000.0, risk_free_rate=RATE)
+        row = sc.opportunity_payload(scored, 1, technicals=tech, settings=FIXTURE_SETTINGS, management=cs.SpreadSettings(), account_value=100000.0, risk_free_rate=RATE)
         json.dumps(row)
         for name in (
             "rank", "ticker", "strategy_label", "spot", "short_strike", "long_strike", "expiry", "dte", "credit", "credit_mid",
@@ -804,14 +859,275 @@ class TestExplanations(unittest.TestCase):
         ):
             self.assertIn(name, row)
         self.assertIsNone(row["pop_broker"], "Yahoo has no broker probability, so none is shown")
-        self.assertEqual(row["suggested_contracts"], cs.suggested_contracts(100000.0, DEFAULTS.max_trade_pct, raw.risk_per_contract))
+        self.assertEqual(row["suggested_contracts"], cs.suggested_contracts(100000.0, FIXTURE_SETTINGS.max_trade_pct, raw.risk_per_contract))
         self.assertTrue(any("Max loss" in risk for risk in row["risks"]))
 
     def test_displayed_text_uses_no_banned_connectors(self):
         scored = score(raw_spread(), stock(earnings_date=EXPIRY))
-        text = " ".join([sc.explanation(scored), scored.technical_text, *sc.risk_reasons(scored), *sc.qualification_reasons(scored)])
+        text = " ".join([
+            sc.explanation(scored), scored.technical_text, sc.rating_reason(scored),
+            *sc.risk_reasons(scored), *sc.qualification_reasons(scored), *(item["text"] for item in sc.attention_items(scored)),
+        ])
         for banned in (" -- ", " — ", "−"):
             self.assertNotIn(banned, text)
+
+
+class TestCreditWidth(unittest.TestCase):
+    """Credit / width is its own hard filter, separate from return on risk."""
+
+    def dollar_on_five(self):
+        short = cs.LegQuote(90.0, 1.70, 1.80, 0.40, 500, 100)
+        long = cs.LegQuote(85.0, 0.70, 0.80, 0.42, 500, 100)
+        return sc.RawSpread("ABC", cs.BULL_PUT, EXPIRY, 35, SPOT, FRESH, short, long, 1.00, 1.00, 0.2, 0.75, None, FEE)
+
+    def test_formula_differs_from_return_on_risk(self):
+        raw = self.dollar_on_five()
+        self.assertAlmostEqual(raw.credit_pct_of_width, 20.0)
+        self.assertAlmostEqual(raw.return_on_risk_pct, 25.0)
+        self.assertAlmostEqual(cs.credit_pct_of_width(0.75, 5.0), 15.0)
+        self.assertAlmostEqual(cs.credit_pct_of_width(1.50, 5.0), 30.0)
+
+    def test_default_is_twenty_five_percent_and_rejects_below_it(self):
+        raw = raw_spread()  # 90/85 put pays about 10% of the width
+        self.assertLess(raw.credit_pct_of_width, 25.0)
+        default_width_rule = scanner_settings(min_credit_width_pct=DEFAULTS.min_credit_width_pct)
+        self.assertEqual(sc.hard_filter_failure(raw, stock(), default_width_rule, TODAY), "Credit under 25% of the width")
+
+    def test_every_default_filter_at_twenty_five_percent_of_the_width(self):
+        # $1.25 on a $5 spread: exactly 25% of the width, 33.3% on risk.
+        short = cs.LegQuote(90.0, 1.70, 1.80, 0.40, 500, 100)
+        long = cs.LegQuote(85.0, 0.45, 0.55, 0.42, 500, 100)
+        at_rule = sc.RawSpread("ABC", cs.BULL_PUT, EXPIRY, 35, SPOT, FRESH, short, long, 1.25, 1.25, 0.20, 0.75, None, FEE)
+        self.assertIsNone(sc.hard_filter_failure(at_rule, stock(), DEFAULTS, TODAY))
+        just_under = sc.RawSpread("ABC", cs.BULL_PUT, EXPIRY, 35, SPOT, FRESH, short, long, 1.24, 1.25, 0.20, 0.75, None, FEE)
+        self.assertEqual(sc.hard_filter_failure(just_under, stock(), DEFAULTS, TODAY), "Credit under 25% of the width")
+
+    def test_boundary_passes_and_zero_turns_it_off(self):
+        raw = self.dollar_on_five()
+        self.assertIsNone(sc.hard_filter_failure(raw, stock(), scanner_settings(min_credit_width_pct=20.0), TODAY))
+        self.assertIn("of the width", sc.hard_filter_failure(raw, stock(), scanner_settings(min_credit_width_pct=20.1), TODAY))
+        self.assertIsNone(sc.hard_filter_failure(raw_spread(), stock(), scanner_settings(min_credit_width_pct=0.0), TODAY))
+
+    def test_independent_of_minimum_return_on_risk(self):
+        raw = self.dollar_on_five()  # 20% of width, 25% on risk
+        by_width = scanner_settings(min_credit_width_pct=21.0, min_ror_pct=0.0)
+        by_ror = scanner_settings(min_credit_width_pct=0.0, min_ror_pct=26.0)
+        self.assertIn("of the width", sc.hard_filter_failure(raw, stock(), by_width, TODAY))
+        self.assertIn("Return on risk under", sc.hard_filter_failure(raw, stock(), by_ror, TODAY))
+
+    def test_setting_round_trips_and_bad_values_keep_the_default(self):
+        settings, warnings = sc.ScannerSettings.from_query({"min_credit_width": ["15"]})
+        self.assertEqual(warnings, [])
+        self.assertEqual(settings.min_credit_width_pct, 15.0)
+        self.assertEqual(settings.as_dict()["min_credit_width"], 15.0)
+        bad, warnings = sc.ScannerSettings.from_query({"min_credit_width": ["150"]})
+        self.assertEqual(bad.min_credit_width_pct, 25.0)
+        self.assertTrue(any("credit / width" in w for w in warnings))
+
+    def test_older_saved_settings_without_it_get_the_default(self):
+        settings, warnings = sc.ScannerSettings.from_query({"min_pop": ["65"]})
+        self.assertEqual(warnings, [])
+        self.assertEqual(settings.min_credit_width_pct, 25.0)
+
+    def test_rejections_are_counted_by_name(self):
+        spreads, _ = build(put_chain())
+        view = rank(spreads, settings=scanner_settings(min_credit_width_pct=DEFAULTS.min_credit_width_pct))
+        self.assertTrue(any(reason == "Credit under 25% of the width" for reason, _ in view.reject_counts))
+
+
+STATIC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "wheel", "static")
+
+
+def static_text(name):
+    with open(os.path.join(STATIC, name), encoding="utf-8") as handle:
+        return handle.read()
+
+
+class TestScannerPage(unittest.TestCase):
+    """The redesign keeps every control: each backend setting has an input on
+    the page, and every element the script looks up exists in index.html."""
+
+    def setUp(self):
+        import re
+
+        self.re = re
+        self.script = static_text("spreadscanner.js")
+        self.html = static_text("index.html")
+        groups = self.script[self.script.index("const FILTER_GROUPS"):self.script.index("const ALL_FIELDS")]
+        self.field_keys = re.findall(r"\{ key: '([a-z_]+)', label:", groups)
+
+    def test_every_setting_has_a_control_exactly_once(self):
+        self.assertEqual(sorted(self.field_keys), sorted(sc.ScannerSettings().as_dict()))
+        self.assertEqual(len(self.field_keys), len(set(self.field_keys)))
+
+    def test_download_settings_are_marked_new_scan(self):
+        # Every setting in scan_key decides what gets downloaded, so the page must say it needs a new scan.
+        scan_fields = {"dte_min", "dte_max", "min_price", "max_price", "min_cap_b", "min_vol_m", "max_stocks", "max_expirations", "etfs"}
+        for key in scan_fields:
+            line = next(line for line in self.script.splitlines() if f"key: '{key}'" in line)
+            self.assertIn("scan: true", line, key)
+
+    def test_every_looked_up_element_exists(self):
+        looked_up = set(self.re.findall(r"\$\('([a-z0-9-]+)'\)", self.script))
+        looked_up |= set(self.re.findall(r"setSummary\('([a-z0-9-]+)'", self.script))
+        self.assertTrue(looked_up)
+        for element_id in looked_up:
+            self.assertIn(f'id="{element_id}"', self.html, element_id)
+
+
+class TestPreferredDteAndRiskLimits(unittest.TestCase):
+    """Preferred DTE orders the list without rejecting; risk limits warn and
+    lower the score without rejecting."""
+
+    def scored_at(self, dte, score_value, rating=sc.GOOD):
+        from dataclasses import replace
+
+        raw = replace(raw_spread(short=92.0, long=90.0), dte=dte, expiry=TODAY + timedelta(days=dte))
+        base = score(raw, settings=DEFAULTS)
+        return sc.ScoredSpread(**{**base.__dict__, "score": score_value, "rating": rating})
+
+    def test_within_a_rating_the_preferred_range_ranks_first(self):
+        short_dte = self.scored_at(20, 69.0)
+        preferred = self.scored_at(35, 61.0)
+        ordered = sorted([short_dte, preferred], key=lambda s: sc.list_order_key(s, DEFAULTS))
+        self.assertEqual([s.raw.dte for s in ordered], [35, 20])
+
+    def test_a_better_rating_still_beats_the_preferred_range(self):
+        very_good_short = self.scored_at(20, 72.0, sc.VERY_GOOD)
+        good_preferred = self.scored_at(35, 65.0, sc.GOOD)
+        ordered = sorted([good_preferred, very_good_short], key=lambda s: sc.list_order_key(s, DEFAULTS))
+        self.assertEqual(ordered[0].rating, sc.VERY_GOOD)
+
+    def test_score_orders_trades_on_the_same_side_of_the_range(self):
+        lower = self.scored_at(31, 61.0)
+        higher = self.scored_at(44, 68.0)
+        ordered = sorted([lower, higher], key=lambda s: sc.list_order_key(s, DEFAULTS))
+        self.assertEqual([s.score for s in ordered], [68.0, 61.0])
+
+    def test_outside_the_preferred_range_is_never_rejected(self):
+        from dataclasses import replace
+
+        settings = scanner_settings()
+        for dte in (7, 20, 50, 60):
+            raw = replace(raw_spread(short=92.0, long=90.0), dte=dte, expiry=TODAY + timedelta(days=dte))
+            self.assertIsNone(sc.hard_filter_failure(raw, stock(), settings, TODAY), dte)
+            view = rank([raw], settings=settings)
+            self.assertEqual([s.raw.dte for s in view.top], [dte])
+        self.assertFalse(any("preferred" in reason.lower() for reason, _ in view.reject_counts))
+
+    def test_default_risk_limits_warn_and_lower_the_score_never_reject(self):
+        raw = raw_spread(short=92.0, long=90.0)
+        # $10,000 account: the default 20% total limit is $2,000, nearly used already.
+        exposure = sc.Exposure(10000.0, "test", 1950.0, {"XYZ": 1950.0}, {}, {})
+        clean = score(raw, settings=scanner_settings(min_score=0.0))
+        crowded = score(raw, exposure=exposure, settings=scanner_settings(min_score=0.0))
+        self.assertIn("Over the total limit", [p.label for p in crowded.penalties])
+        self.assertLess(crowded.score, clean.score)
+        self.assertTrue(any("over your" in w for w in crowded.warnings))
+        view = rank([raw], exposure=exposure, settings=scanner_settings(min_score=0.0))
+        self.assertEqual(len(view.top), 1, "a risk limit never hides a trade")
+
+
+class TestOpportunityStatus(unittest.TestCase):
+    """What the list shows about each row: rating reason, quote state, attention, risk impact."""
+
+    def exposure(self, *, account_value=100000.0, by_ticker=None, by_sector=None, total=0.0):
+        return sc.Exposure(account_value, "test", total, by_ticker or {}, by_sector or {}, {})
+
+    def payload(self, scored, *, exposure=None, list_warnings=()):
+        return sc.opportunity_payload(
+            scored, 1, technicals=None, settings=FIXTURE_SETTINGS, management=cs.SpreadSettings(), account_value=100000.0,
+            risk_free_rate=RATE, list_warnings=list_warnings, exposure=exposure,
+        )
+
+    def test_uncapped_rating_names_its_score_band(self):
+        scored = score(raw_spread())
+        self.assertIsNone(scored.binding_cap)
+        self.assertEqual(scored.uncapped_rating, scored.rating)
+        self.assertTrue(sc.rating_reason(scored).startswith(f"Score {scored.score:.0f}"))
+
+    def test_capped_rating_names_the_cap_that_held_it(self):
+        raw = raw_spread(short=92.0, long=90.0)  # scores Good on fresh quotes
+        stale = score(raw, now=NOW + timedelta(hours=8))
+        self.assertEqual(stale.rating, sc.WATCH)
+        self.assertNotEqual(stale.uncapped_rating, sc.WATCH)
+        self.assertEqual(stale.binding_cap, "Held at Watch: the quotes aren't current.")
+        self.assertIn(f"would rate {stale.uncapped_rating}", sc.rating_reason(stale))
+
+    def test_old_quotes_are_never_actionable(self):
+        raw = raw_spread(short=92.0, long=90.0)
+        fresh = self.payload(score(raw))
+        stale = self.payload(score(raw, now=NOW + timedelta(hours=8)))
+        self.assertTrue(fresh["quote_actionable"])
+        self.assertEqual(fresh["quote_word"], "Delayed")
+        self.assertFalse(stale["quote_actionable"])
+        self.assertEqual(stale["quote_word"], "Old")
+        self.assertTrue(stale["needs_attention"])
+        self.assertTrue(stale["rating_capped"])
+
+    def test_cached_quotes_need_a_refresh(self):
+        timing = cs.QuoteTiming(NOW, NOW - timedelta(minutes=15))
+        row = self.payload(score(raw_spread(put_chain(timing=timing)), now=NOW + timedelta(minutes=1)))
+        self.assertEqual(row["quote_word"], "Cached")
+        self.assertFalse(row["quote_actionable"])
+
+    def test_attention_lists_warnings_once_and_not_the_quote_line(self):
+        scored = score(raw_spread(), stock(earnings_date=EXPIRY - timedelta(days=3)), now=NOW + timedelta(hours=8))
+        texts = [item["text"] for item in sc.attention_items(scored, ["3 of the listed trades are in Energy."])]
+        self.assertTrue(any("Earnings on" in text for text in texts))
+        self.assertIn("3 of the listed trades are in Energy.", texts)
+        self.assertNotIn(sc.quote_label(*scored.quote), texts)
+        self.assertEqual(len(texts), len(set(texts)))
+
+    def test_risks_are_red_and_come_before_data_gaps(self):
+        exposure = self.exposure(by_ticker={"ABC": 1230.0}, total=1230.0)
+        scored = score(raw_spread(put_chain(open_interest=None)), stock(earnings_date=None), exposure=exposure)
+        items = sc.attention_items(scored)
+        severity = {item["text"]: item["severity"] for item in items}
+        self.assertEqual(severity["You already have $1,230.00 of max loss open in ABC."], sc.ATTENTION_RISK)
+        self.assertEqual(severity[sc.NO_EARNINGS_DATE_WARNING], sc.ATTENTION_DATA)
+        self.assertEqual(severity[sc.NO_OPEN_INTEREST_WARNING], sc.ATTENTION_DATA)
+        self.assertEqual(items[0]["severity"], sc.ATTENTION_RISK, "the row shows the first item, so the worst comes first")
+        kinds = [item["severity"] for item in items]
+        self.assertEqual(kinds, sorted(kinds, key=lambda kind: kind != sc.ATTENTION_RISK))
+
+    def test_list_warnings_are_risks(self):
+        items = sc.attention_items(score(raw_spread()), ["2 of the listed trades are in Energy."])
+        self.assertEqual(items, [{"text": "2 of the listed trades are in Energy.", "severity": sc.ATTENTION_RISK}])
+
+    def test_clean_fresh_trade_needs_no_attention(self):
+        row = self.payload(score(raw_spread()))
+        self.assertEqual(row["attention"], [])
+        self.assertFalse(row["needs_attention"])
+
+    def test_credit_pct_of_width_is_in_the_row(self):
+        raw = raw_spread()
+        row = self.payload(score(raw))
+        self.assertEqual(row["credit_pct_of_width"], round(raw.credit / raw.width * 100, 1))
+
+    def test_risk_impact_matches_the_penalties(self):
+        raw = raw_spread()
+        settings = scanner_settings(max_ticker_pct=0.5)  # $500 limit on a $100,000 account
+        exposure = self.exposure(by_ticker={"ABC": 400.0}, by_sector={"Information Technology": 400.0}, total=400.0)
+        scored = score(raw, exposure=exposure, settings=settings)
+        row = sc.opportunity_payload(
+            scored, 1, technicals=None, settings=settings, management=cs.SpreadSettings(), account_value=100000.0,
+            risk_free_rate=RATE, exposure=exposure,
+        )
+        impact = {item["kind"]: item for item in row["risk_impact"]}
+        self.assertEqual(list(impact), [sc.TRADE_LIMIT, sc.TICKER_LIMIT, sc.SECTOR_LIMIT, sc.TOTAL_LIMIT])
+        ticker = impact[sc.TICKER_LIMIT]
+        self.assertEqual(ticker["open_before"], 400.0)
+        self.assertAlmostEqual(ticker["with_trade"], 400.0 + raw.max_loss, places=2)
+        self.assertEqual(ticker["limit"], 500.0)
+        self.assertTrue(ticker["over"])
+        over_labels = {p.label for p in scored.penalties if p.label.startswith("Over the")}
+        self.assertEqual(over_labels, {"Over the ticker limit"})
+        self.assertFalse(impact[sc.TOTAL_LIMIT]["over"])
+
+    def test_risk_impact_without_an_account_value_has_no_limits(self):
+        row = self.payload(score(raw_spread()), exposure=self.exposure(account_value=None))
+        self.assertTrue(all(item["limit"] is None and not item["over"] for item in row["risk_impact"]))
 
 
 class FakeProvider:
@@ -858,7 +1174,7 @@ class FakeProvider:
 
 
 def run_fake(provider=None, settings=None):
-    settings = settings or sc.ScannerSettings(etfs=("SPY",))
+    settings = settings or scanner_settings(etfs=("SPY",))
     provider = provider or FakeProvider()
     snapshot = svc.run_scan(
         provider, settings, scan_id=1, today=TODAY, now=lambda: NOW, risk_free_rate=RATE, fee_per_contract=FEE
@@ -879,7 +1195,7 @@ class TestStagedScan(unittest.TestCase):
         self.assertTrue(snapshot.spreads)
 
     def test_max_stocks_limits_chains_and_is_reported(self):
-        settings = sc.ScannerSettings(etfs=("SPY",), max_stocks=1)
+        settings = scanner_settings(etfs=("SPY",), max_stocks=1)
         snapshot, provider = run_fake(settings=settings)
         self.assertEqual(len({t for t, _ in provider.chain_calls} - {"SPY"}), 1)
         self.assertTrue(any("most actively traded" in reason for reason in snapshot.screen_rejects))
@@ -904,7 +1220,7 @@ class TestStagedScan(unittest.TestCase):
     def test_a_top_chain_failing_verification_loses_its_spreads(self):
         snapshot, provider = run_fake()
         provider.failing_chains.add(("ABC", EXPIRY))
-        verified = svc.verify_top(snapshot, provider, sc.ScannerSettings(etfs=("SPY",)), now=lambda: NOW, risk_free_rate=RATE, fee_per_contract=FEE)
+        verified = svc.verify_top(snapshot, provider, scanner_settings(etfs=("SPY",)), now=lambda: NOW, risk_free_rate=RATE, fee_per_contract=FEE)
         self.assertFalse([s for s in verified.spreads if s.ticker == "ABC"], "old prices don't survive a failed recheck")
         self.assertIn("failed", verified.verify_note)
 
@@ -959,13 +1275,13 @@ def make_service(provider=None):
 
 def view_of(service, settings=None, positions=(), equity=(100000.0, "test"), **kwargs):
     return service.view(
-        settings or sc.ScannerSettings(etfs=("SPY",)), management=cs.SpreadSettings(), positions=list(positions), equity=equity, now=NOW, **kwargs
+        settings or scanner_settings(etfs=("SPY",)), management=cs.SpreadSettings(), positions=list(positions), equity=equity, now=NOW, **kwargs
     )
 
 
 class TestService(unittest.TestCase):
     def setUp(self):
-        self.settings = sc.ScannerSettings(etfs=("SPY",))
+        self.settings = scanner_settings(etfs=("SPY",))
 
     def fresh_snapshot(self, service):
         # The real clock would mark fake quotes stale; the snapshot itself is what's under test.
@@ -993,9 +1309,11 @@ class TestService(unittest.TestCase):
     def test_scan_download_setting_change_flags_a_rescan(self):
         service = make_service()
         self.fresh_snapshot(service)
-        changed = sc.ScannerSettings(etfs=("SPY",), max_stocks=3)
+        changed = scanner_settings(etfs=("SPY",), max_stocks=3)
         self.assertTrue(view_of(service, changed)["rescan_needed"])
-        filtered = sc.ScannerSettings(etfs=("SPY",), min_pop_pct=65.0)
+        wider_window = scanner_settings(etfs=("SPY",), dte_min=25)
+        self.assertTrue(view_of(service, wider_window)["rescan_needed"], "DTE from decides what is downloaded")
+        filtered = scanner_settings(etfs=("SPY",), min_pop_pct=65.0)
         self.assertFalse(view_of(service, filtered)["rescan_needed"])
 
     def test_filter_change_makes_no_network_calls(self):
@@ -1003,7 +1321,7 @@ class TestService(unittest.TestCase):
         service = make_service(provider)
         self.fresh_snapshot(service)
         before = len(provider.chain_calls)
-        view_of(service, sc.ScannerSettings(etfs=("SPY",), min_pop_pct=90.0))
+        view_of(service, scanner_settings(etfs=("SPY",), min_pop_pct=90.0))
         self.assertEqual(len(provider.chain_calls), before)
 
     def test_refresh_needs_a_scan_and_rereads_only_top_chains(self):

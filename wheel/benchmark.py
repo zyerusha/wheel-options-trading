@@ -45,7 +45,7 @@ UNCLASSIFIED = "UNCLASSIFIED"
 
 # Ordered most-specific-first, the same idiom as wheel.parser._ACTION_PATTERNS.
 # "DISTRIBUTION NAME/SYMBOL CHANGE" must precede any looser "distribution" rule:
-# it is a corporate-action rename (see docs/DESIGN.md "Corporate actions"), not
+# it is a corporate-action rename (see docs/engine.md "Replay rules"), not
 # cash leaving or entering the account.
 _CASHFLOW_PATTERNS: Sequence[tuple[str, str]] = (
     (r"DISTRIBUTION\s+NAME/SYMBOL\s+CHANGE", INTERNAL),

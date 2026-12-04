@@ -15,27 +15,36 @@
   'use strict';
 
   // Must match SCANNER_API_VERSION in wheel/spreadscanner.py.
-  const SCANNER_API_VERSION = 1;
+  const SCANNER_API_VERSION = 2;
   const POLL_WHILE_RUNNING_MS = 1500;
   // Re-ranking is local, but open positions rarely change between price refreshes.
   const BACKGROUND_REFRESH_MS = 30000;
   // The exit rules are the tab's Strategy settings, so both sections agree.
   const MANAGEMENT_KEYS = ['profit_target_pct', 'loss_multiple', 'time_exit_dte'];
 
+  // Every scanner setting, in four groups by what changing it does. `scan: true`
+  // marks a setting that decides what gets downloaded, so it needs a new scan.
+  // Within a group the settings people change most come first; `divider` starts
+  // the less often changed ones.
   const FILTER_GROUPS = [
     {
-      title: 'What to show',
-      hint: 'Applied right away to the last scan. A spread that fails one of these is rejected.',
+      key: 'trade',
+      title: 'Trade selection',
+      kind: 'Hard filters',
+      open: true,
+      hint: 'A spread that fails any of these is rejected.',
       fields: [
         { key: 'strategy', label: 'Spread type', options: [['BOTH', 'Both'], ['BULL_PUT', 'Bull put'], ['BEAR_CALL', 'Bear call']] },
         { key: 'asset_class', label: 'Stocks or ETFs', options: [['BOTH', 'Both'], ['ETF', 'ETFs only'], ['STOCK', 'Stocks only']] },
         { key: 'min_pop', label: 'Min chance of profit %' },
-        { key: 'min_ror', label: 'Min return on risk %' },
-        { key: 'min_ann_ror', label: 'Min annualized return %' },
+        { key: 'min_ror', label: 'Min return on risk %', hint: 'Credit ÷ (width - credit). $1.00 on a $5 spread = 25%.' },
+        { key: 'min_credit_width', label: 'Min credit / width %', hint: 'Credit ÷ width. $1.00 on a $5 spread = 20%. Set 0 to turn it off.' },
         { key: 'delta_min', label: 'Lowest short delta', hint: 'In delta points: 10 = 0.10.' },
         { key: 'delta_max', label: 'Highest short delta', hint: 'In delta points: 25 = 0.25.' },
         { key: 'dte_min', label: 'DTE from', scan: true },
         { key: 'dte_max', label: 'DTE to', scan: true },
+        { divider: 'Less often changed' },
+        { key: 'min_ann_ror', label: 'Min annualized return %' },
         { key: 'min_credit', label: 'Min credit $', step: 0.05 },
         { key: 'max_width', label: 'Max width $' },
         { key: 'min_liquidity', label: 'Min liquidity (0-100)' },
@@ -45,18 +54,22 @@
       ],
     },
     {
-      title: 'How to rank',
-      hint: 'These order the list; they never reject a trade.',
+      key: 'ranking',
+      title: 'Ranking and presentation',
+      kind: 'Ranking',
+      hint: 'These decide the order and how many trades can share a ticker or sector. They never reject a trade.',
       fields: [
         { key: 'top_n', label: 'Opportunities shown' },
         { key: 'max_per_ticker', label: 'Most per ticker' },
         { key: 'max_per_sector', label: 'Most per sector' },
-        { key: 'dte_pref_min', label: 'Preferred DTE from', scan: true },
-        { key: 'dte_pref_max', label: 'Preferred DTE to', scan: true },
+        { key: 'dte_pref_min', label: 'Preferred DTE from', scan: true, hint: 'Within a rating, trades inside this range are listed first. Also decides which expirations get downloaded first. Never rejects a trade.' },
+        { key: 'dte_pref_max', label: 'Preferred DTE to', scan: true, hint: 'Within a rating, trades inside this range are listed first. Also decides which expirations get downloaded first. Never rejects a trade.' },
       ],
     },
     {
-      title: 'Your risk limits',
+      key: 'risk',
+      title: 'Account risk limits',
+      kind: 'Risk limits',
       hint: '% of account value, measured by max loss. Going over warns you and lowers the score; it never hides the trade. Buying power is not the same as acceptable risk.',
       fields: [
         { key: 'max_trade_pct', label: 'Max per trade %', step: 0.25 },
@@ -66,8 +79,10 @@
       ],
     },
     {
-      title: 'What to scan',
-      hint: 'These decide what gets downloaded, so they apply on the next scan.',
+      key: 'universe',
+      title: 'Scan universe',
+      kind: 'New scan',
+      hint: 'These decide which tickers get downloaded, so they apply on the next scan.',
       fields: [
         { key: 'min_price', label: 'Stock price from $', scan: true },
         { key: 'max_price', label: 'Stock price to $', scan: true },
@@ -79,8 +94,9 @@
       ],
     },
   ];
-  const ALL_FIELDS = FILTER_GROUPS.flatMap((g) => g.fields);
+  const ALL_FIELDS = FILTER_GROUPS.flatMap((g) => g.fields.filter((f) => f.key));
   const FIELD_KEYS = new Set(ALL_FIELDS.map((f) => f.key));
+  const TABLE_COLUMNS = 11;
 
   const scan = {
     data: null,
@@ -118,18 +134,36 @@
     return params;
   }
 
+  function changedText(count) {
+    return count ? `${count} changed` : '';
+  }
+
   function buildFilterForm() {
     const host = $('scanner-filter-groups');
     clear(host);
     for (const group of FILTER_GROUPS) {
-      const section = el('div', { class: 'scanner-filter-group' });
-      section.appendChild(el('h4', {}, group.title));
+      const section = el('details', { class: 'scanner-filter-group', id: `scanner-group-${group.key}` });
+      if (group.open) section.open = true;
+      const summary = el('summary');
+      summary.appendChild(el('span', { class: 'scanner-group-title' }, group.title));
+      summary.appendChild(el('span', { class: 'scanner-tag' }, group.kind));
+      summary.appendChild(el('span', { class: 'scanner-changed', id: `scanner-group-${group.key}-changed` }));
+      section.appendChild(summary);
       section.appendChild(el('p', { class: 'hint' }, group.hint));
       const grid = el('div', { class: 'spreads-settings' });
       for (const field of group.fields) {
+        if (field.divider) {
+          grid.appendChild(el('div', { class: 'scanner-divider' }, field.divider));
+          continue;
+        }
         const wrap = el('div', { class: 'field' });
         const id = `scanner-setting-${field.key}`;
-        wrap.appendChild(el('label', { for: id }, field.label));
+        const label = el('label', { for: id }, field.label);
+        if (field.scan && group.kind !== 'New scan') {
+          label.appendChild(document.createTextNode(' '));
+          label.appendChild(el('span', { class: 'scanner-tag' }, 'New scan'));
+        }
+        wrap.appendChild(label);
         let input;
         if (field.options) {
           input = el('select', { id });
@@ -174,6 +208,15 @@
         input.value = field.list ? value.join(', ') : String(value);
       }
     }
+    // "Changed" counts what the reader set, so Reset to defaults has something to say.
+    const overrides = state.creditSpreadScanner || {};
+    let total = 0;
+    for (const group of FILTER_GROUPS) {
+      const count = group.fields.filter((f) => f.key && f.key in overrides).length;
+      total += count;
+      $(`scanner-group-${group.key}-changed`).textContent = changedText(count);
+    }
+    $('scanner-filters-changed').textContent = changedText(total);
     const notes = $('scanner-settings-warnings');
     clear(notes);
     if (data.settings_warnings.length) {
@@ -264,11 +307,18 @@
     return el('span', { class: `badge spread-status ${RATING_KIND[rating] || 'unknown'}` }, rating);
   }
 
+  /** Spread type as a badge: its own colour and an arrow for the direction the
+   *  trade needs, so the two types differ by more than colour. */
+  function strategyBadge(row) {
+    const bull = row.strategy === 'BULL_PUT';
+    return el('span', { class: `badge strategy-badge ${bull ? 'bull-put' : 'bear-call'}` }, `${bull ? '▲' : '▼'} ${row.strategy_label}`);
+  }
+
   function factsList(rows) {
     const list = el('dl', { class: 'scanner-facts' });
-    for (const [name, value, tip] of rows) {
+    for (const [name, value, tip, valueClass] of rows) {
       const term = el('dt', {}, name);
-      const detail = el('dd', {}, value === null || value === undefined ? '—' : String(value));
+      const detail = el('dd', { class: valueClass || null }, value === null || value === undefined ? '—' : String(value));
       if (tip) setFormula(detail, tip);
       list.appendChild(term);
       list.appendChild(detail);
@@ -297,17 +347,12 @@
 
   /* ------------------------------------------------------------ status */
 
+  /** Progress, problems and what to do about them. Counts live in the summary
+   *  and in "Ticker universe and scan coverage". */
   function renderStatus(data) {
     const host = $('scanner-status');
     clear(host);
     const s = data.scan;
-    const parts = [];
-    if (s.last_scan_at) {
-      parts.push(`Last scan ${clockTime(s.last_scan_at)}, took ${Math.round(s.duration_seconds)} sec.`);
-      if (s.verified_at) parts.push(`Top quotes checked ${clockTime(s.verified_at)}.`);
-    } else if (!s.running) {
-      parts.push('No scan yet.');
-    }
     if (s.running) {
       const count = s.total ? ` (${s.done.toLocaleString()} of ${s.total.toLocaleString()})` : '';
       const progress = el('div', { class: 'scanner-progress' });
@@ -318,22 +363,8 @@
         progress.appendChild(bar);
       }
       host.appendChild(progress);
-    }
-    if (parts.length) host.appendChild(el('p', { class: 'hint' }, parts.join(' ')));
-    if (s.last_scan_at) {
-      const counts = el('div', { class: 'spreads-exits' });
-      [
-        ['Tickers looked at', s.universe_size],
-        ['Passed the stock screen', s.stocks_passed],
-        ['Stocks and ETFs scanned', s.underlyings_scanned],
-        ['Option chains read', s.chains_fetched],
-        ['Spreads checked', data.evaluated],
-        ['Qualified', data.qualified],
-      ].forEach(([name, value]) => {
-        counts.appendChild(el('span', {}, `${name}: ${value === undefined || value === null ? '—' : value.toLocaleString()}`));
-      });
-      host.appendChild(counts);
-      host.appendChild(el('p', { class: 'hint' }, `Data: ${s.data_source}. ${s.verify_note || ''}`));
+    } else if (!s.last_scan_at) {
+      host.appendChild(el('p', { class: 'hint' }, 'No scan yet.'));
     }
     const notices = [];
     if (s.error) notices.push(['err', s.error]);
@@ -341,9 +372,7 @@
     if (data.rescan_needed) notices.push(['', 'You changed what to scan. These results still use the old settings until you run a new scan.']);
     const counted = data.quote_counts || {};
     if ((counted.STALE || 0) + (counted.UNAVAILABLE || 0) > 0) {
-      notices.push(['', "Some quotes are old, usually because the market is closed. Those trades are held at Watch until quotes are current: run a scan during market hours before acting."]);
-    } else if (counted.CACHED) {
-      notices.push(['', 'These quotes are from earlier in this scan. Use Refresh top opportunities for current prices.']);
+      notices.push(['', 'Some quotes are old, usually because the market is closed. Those trades are held at Watch and are not actionable: run a scan during market hours before acting.']);
     }
     if ((data.warnings || []).length) notices.push(['', 'Some data could not be loaded: ' + data.warnings.join(' ')]);
     for (const [kind, text] of notices) host.appendChild(el('div', { class: `notice ${kind}` }, text));
@@ -353,7 +382,95 @@
     $('scanner-refresh').disabled = running || !data.has_results;
   }
 
+  /* ------------------------------------------------------------ summary */
+
+  function stat(label, value, foot, { warn = false, tip = null, valueClass = '' } = {}) {
+    const box = el('div', { class: `scanner-stat${warn ? ' warn' : ''}` });
+    box.appendChild(el('div', { class: 'label' }, label));
+    box.appendChild(el('div', { class: `value ${valueClass}` }, value));
+    if (foot) box.appendChild(el('div', { class: 'foot' }, foot));
+    if (tip) setFormula(box, tip);
+    return box;
+  }
+
+  /** Listed rows by quote state, in the backend's words, best first. */
+  function quoteSummary(rows) {
+    const order = ['Live', 'Delayed', 'Cached', 'Old', 'Unavailable'];
+    const counts = {};
+    rows.forEach((row) => { counts[row.quote_word] = (counts[row.quote_word] || 0) + 1; });
+    const parts = order.filter((word) => counts[word]).map((word) => `${counts[word]} ${word.toLowerCase()}`);
+    const old = (counts.Old || 0) + (counts.Unavailable || 0);
+    let foot = "Yahoo's free option quotes are delayed, never live.";
+    if (old) foot = 'Old quotes are not actionable. Scan during market hours.';
+    else if (counts.Cached) foot = 'Use Refresh top opportunities before acting.';
+    return { text: parts.join(', ') || '—', foot, warn: Boolean(old || counts.Cached) };
+  }
+
+  function riskSummary(exposure) {
+    if (!exposure) return null;
+    if (exposure.account_value === null) {
+      return { value: usdWhole(exposure.total.used), foot: 'Max loss of open spreads. No account value, so no limits are checked.', warn: false };
+    }
+    const over = [exposure.total, ...exposure.tickers, ...exposure.sectors].filter((row) => row.over).map((row) => row.name);
+    return {
+      value: `${usdWhole(exposure.total.used)} of ${usdWhole(exposure.total.limit)}`,
+      foot: over.length ? `Over a limit: ${over.join(', ')}` : 'Max loss of open spreads; within your limits.',
+      warn: over.length > 0,
+    };
+  }
+
+  function renderSummary(data) {
+    const host = $('scanner-summary');
+    clear(host);
+    const s = data.scan;
+    if (!s.last_scan_at) return;
+    const rows = data.opportunities || [];
+    const checked = s.verified_at ? ` Top quotes checked ${clockTime(s.verified_at)}.` : '';
+    host.appendChild(stat('Last scan', clockTime(s.last_scan_at), `Took ${Math.round(s.duration_seconds)} sec.${checked}`));
+    host.appendChild(stat('Qualified', (data.qualified ?? 0).toLocaleString(), `Showing the best ${rows.length}.`, {
+      tip: 'Spreads that pass every hard filter and your minimum score, counting one width per short strike.',
+    }));
+    const attention = rows.filter((row) => row.needs_attention).length;
+    host.appendChild(stat('Need attention', String(attention), attention ? 'Warnings or quotes to check before acting.' : 'No warnings on the listed trades.', { warn: attention > 0 }));
+    const quotes = quoteSummary(rows);
+    host.appendChild(stat('Quotes', quotes.text, quotes.foot, { warn: quotes.warn }));
+    const risk = riskSummary(data.exposure);
+    if (risk) host.appendChild(stat('Your spread risk', risk.value, risk.foot, { warn: risk.warn, valueClass: 'neg' }));
+  }
+
   /* ------------------------------------------------------------ top list */
+
+  const QUOTE_KIND = { Live: 'ok', Delayed: 'ok', Cached: 'review', Old: 'fail', Unavailable: 'fail' };
+
+  /** What the reader can do with this row's prices, in words. */
+  function quoteStatusText(row) {
+    if (row.quote_actionable) {
+      const count = row.attention.length;
+      return count ? `${count} warning${count === 1 ? '' : 's'}` : 'Quotes current';
+    }
+    return row.quote_word === 'Cached' ? 'Refresh first' : 'Not actionable';
+  }
+
+  /** The line under a row: why it qualifies, why its rating, what to check. */
+  function rowNotes(row) {
+    const td = el('td', { class: 'left', colspan: String(TABLE_COLUMNS) });
+    const line = (label, text, cls = '') => {
+      const div = el('div', { class: `scanner-note ${cls}` });
+      div.appendChild(el('strong', {}, `${label}: `));
+      div.appendChild(document.createTextNode(text));
+      td.appendChild(div);
+    };
+    line('Qualifies', row.reasons.length ? row.reasons.join(' ') : 'It clears your rules, but no part of it stands out.');
+    if (row.rating_capped) line('Rating', row.rating_reason);
+    if (row.attention.length) {
+      // Risks come first, so the line shows the worst item and takes its colour:
+      // red for a risk to the trade, amber for missing data.
+      const first = row.attention[0];
+      const more = row.attention.length - 1;
+      line('Check first', first.text + (more ? ` Plus ${more} more in the details.` : ''), first.severity === 'risk' ? 'risk' : 'data');
+    }
+    return td;
+  }
 
   function renderTop(data) {
     const host = $('scanner-top');
@@ -365,14 +482,14 @@
     const rows = data.opportunities;
     if (!rows.length) {
       host.appendChild(
-        el('p', { class: 'hint' }, 'No spread passes your rules right now. That is a real answer: look under "Why trades were rejected" to see what stopped them, or loosen a filter.')
+        el('p', { class: 'hint' }, 'No spread passes your rules right now. That is a real answer: open "Why trades were rejected" below to see what stopped them, or loosen a filter.')
       );
       return;
     }
     const table = el('table', { class: 'spreads-table scanner-table' });
     const thead = el('thead');
     const headRow = el('tr');
-    ['#', 'Ticker', 'Type', 'Price', 'Strikes', 'Expires', 'Credit', 'Max profit / loss', 'Chance of profit (est.)', 'Return on risk / annualized', 'Short delta', 'Score'].forEach(
+    ['Rank', 'Ticker', 'Type', 'Strikes', 'Expires', 'Credit', 'Chance of profit (est.)', 'Return on risk', 'Max profit', 'Max loss', 'Status'].forEach(
       (label, index) => headRow.appendChild(el('th', { class: index < 2 ? 'left' : '' }, label))
     );
     thead.appendChild(headRow);
@@ -380,7 +497,11 @@
     const tbody = el('tbody');
     for (const row of rows) {
       const open = scan.expanded.has(row.id);
-      const tr = el('tr', { class: 'scanner-row has-detail', tabindex: '0', 'aria-expanded': String(open) });
+      const stale = !row.quote_actionable && row.quote_word !== 'Cached';
+      // An opened trade's three rows (row, note line, analysis) share one
+      // background so they read as one block.
+      const group = open ? ' is-open' : '';
+      const tr = el('tr', { class: `scanner-row has-detail${stale ? ' stale' : ''}${group}`, tabindex: '0', 'aria-expanded': String(open) });
       const toggle = () => {
         if (scan.expanded.has(row.id)) scan.expanded.delete(row.id);
         else scan.expanded.add(row.id);
@@ -395,55 +516,61 @@
           toggle();
         }
       });
-      const cell = (primary, sub, { left = false, tip = null } = {}) => {
-        const td = el('td', { class: left ? 'left' : 'num' });
+      const cell = (primary, sub, { left = false, tip = null, valueClass = '' } = {}) => {
+        const td = el('td', { class: `${left ? 'left' : 'num'} ${valueClass}`.trim() });
         if (primary instanceof Node) td.appendChild(primary);
         else td.appendChild(el('div', {}, primary));
         if (sub) td.appendChild(el('div', { class: 'sub' }, sub));
         if (tip) setFormula(td, tip);
         tr.appendChild(td);
       };
-      cell(String(row.rank), null, { left: true });
+      const rating = el('div', { class: 'scanner-rank' });
+      rating.appendChild(el('strong', {}, `#${row.rank}`));
+      rating.appendChild(ratingBadge(row.rating));
+      cell(rating, null, { left: true, tip: `${row.rating_reason}\n\nOpen the row to see exactly how the score was built.` });
       cell(tickerLink(row.ticker), row.is_etf ? 'ETF' : row.sector || 'Sector unknown', { left: true, tip: row.name });
-      cell(row.strategy_label);
-      cell(usd(row.spot), null, { tip: row.quote_label });
-      cell(strikeText(row), `Width ${usd(row.width)}`);
-      cell(shortDay(row.expiry), `${row.dte} DTE`);
-      cell(usd(row.credit), `Mid ${usd(row.credit_mid)}`, { tip: formula([
+      cell(strategyBadge(row));
+      cell(strikeText(row), `${usd(row.width)} wide`);
+      cell(shortDay(row.expiry), `${row.dte} DTE${row.dte_in_preferred ? '' : ', outside preferred'}`);
+      cell(usd(row.credit), `${pct(row.credit_pct_of_width)} of width`, { tip: formula([
         'Credit = short bid - long ask',
         `= ${usd(row.short_leg.bid)} - ${usd(row.long_leg.ask)}`,
         `= ${usd(row.credit)}`,
         '',
-        'The midpoint is an estimate of a better fill.',
-      ]) });
-      cell(usd(row.max_profit), usd(row.max_loss), { tip: formula([
-        `Max profit: ${usd(row.max_profit)}`,
-        `Max loss: ${usd(row.max_loss)}`,
-        '  Per spread, before fees.',
+        'Credit / width = credit ÷ width',
+        `= ${usd(row.credit)} ÷ ${usd(row.width)}`,
+        `= ${pct(row.credit_pct_of_width)}`,
+        '',
+        `Midpoint credit (estimate of a better fill): ${usd(row.credit_mid)}`,
       ]) });
       cell(pct(row.pop_pct, 0), null, { tip: row.pop_model_note });
-      cell(pct(row.ror_pct), `${pct(row.annualized_ror_pct, 0)} a year`, { tip: formula([
+      cell(pct(row.ror_pct), null, { tip: formula([
         'Return on risk = credit ÷ (width - credit)',
         `= ${usd(row.credit)} ÷ (${usd(row.width)} - ${usd(row.credit)})`,
         `= ${pct(row.ror_pct)}`,
-        '',
-        'Annualized = return on risk × 365 ÷ DTE',
-        `= ${pct(row.ror_pct)} × 365 ÷ ${row.dte}`,
-        `= ${pct(row.annualized_ror_pct, 0)}`,
       ]) });
-      cell(row.short_delta.toFixed(1));
-      const score = el('div', { class: 'scanner-score' });
-      score.appendChild(el('strong', {}, row.score.toFixed(0)));
-      score.appendChild(ratingBadge(row.rating));
-      cell(score, null, { tip: 'Open the row to see exactly how this score was built.' });
+      cell(usd(row.max_profit), null, { valueClass: 'pos', tip: formula([
+        'Max profit = credit × 100',
+        `= ${usd(row.credit)} × 100`,
+        `= ${usd(row.max_profit)}`,
+        '  The premium you keep if both legs expire worthless, before fees.',
+      ]) });
+      cell(usd(row.max_loss), null, { valueClass: 'neg', tip: formula([
+        'Max loss = (width - credit) × 100',
+        `= (${usd(row.width)} - ${usd(row.credit)}) × 100`,
+        `= ${usd(row.max_loss)}`,
+        '  Per spread, before fees.',
+      ]) });
+      const status = el('span', { class: `badge spread-status ${QUOTE_KIND[row.quote_word] || 'unknown'}` }, `${row.quote_word} quote`);
+      cell(status, quoteStatusText(row), { tip: row.quote_label });
       tbody.appendChild(tr);
 
-      const why = el('tr', { class: 'spread-detail' });
-      why.appendChild(el('td', { class: 'left', colspan: '12' }, row.explanation));
-      tbody.appendChild(why);
+      const notes = el('tr', { class: `spread-detail${stale ? ' stale' : ''}${group}` });
+      notes.appendChild(rowNotes(row));
+      tbody.appendChild(notes);
       if (open) {
-        const detailRow = el('tr', { class: 'scanner-detail-row' });
-        const td = el('td', { class: 'left', colspan: '12' });
+        const detailRow = el('tr', { class: 'scanner-detail-row is-open' });
+        const td = el('td', { class: 'left', colspan: String(TABLE_COLUMNS) });
         detailRow.appendChild(td);
         tbody.appendChild(detailRow);
         td.appendChild(detailPanel(row));
@@ -465,6 +592,7 @@
     const chartHost = el('div', { class: 'scanner-chart' });
     const svg = svgEl('svg', { id: chartId(row), role: 'img', 'aria-label': `${row.ticker} daily closing prices with this spread's strikes` });
     chartHost.appendChild(svg);
+    panel.appendChild(wide(detailSection('Summary', el('p', {}, row.explanation), el('p', { class: 'hint' }, row.rating_reason))));
     panel.appendChild(wide(detailSection(`${row.ticker} price, last ${row.chart.length} sessions`, chartHost, row.history_note ? el('p', { class: 'hint' }, row.history_note) : null)));
 
     panel.appendChild(detailSection('Trade', factsList([
@@ -472,13 +600,23 @@
       ['Breakeven at expiration', usd(row.breakeven)],
       ['Credit, conservative', usd(row.credit)],
       ['Credit at midpoint (estimate)', usd(row.credit_mid)],
-      ['Max profit', usd(row.max_profit)],
-      ['Max loss', usd(row.max_loss)],
+      ['Credit / width', pct(row.credit_pct_of_width), 'Credit ÷ width. Not the same as return on risk, which divides by width - credit.'],
+      ['Max profit', usd(row.max_profit), null, 'pos'],
+      ['Max loss', usd(row.max_loss), null, 'neg'],
       ['Return on risk', pct(row.ror_pct)],
-      ['Annualized return', pct(row.annualized_ror_pct, 0)],
+      ['Annualized return', pct(row.annualized_ror_pct, 0), formula([
+        'Annualized = return on risk × 365 ÷ DTE',
+        `= ${pct(row.ror_pct)} × 365 ÷ ${row.dte}`,
+        `= ${pct(row.annualized_ror_pct, 0)}`,
+        '  Simple, not compounded. Short DTE inflates it, so it is never the only ranking input.',
+      ])],
+      ['Short delta', `${row.short_delta.toFixed(1)} (${(row.short_delta / 100).toFixed(3)})`],
       ['Fees to open, close', `${usd(row.open_fees)}, ${usd(row.round_trip_fees - row.open_fees)}`],
       ['Suggested contracts', row.suggested_contracts],
     ])));
+
+    const impact = riskImpactSection(row);
+    if (impact) panel.appendChild(impact);
 
     panel.appendChild(detailSection('Odds and value', factsList([
       ['Chance of profit (model)', row.pop_pct === null ? 'Unavailable' : pct(row.pop_pct, 0), row.pop_model_note],
@@ -560,7 +698,7 @@
     const total = el('tr', { class: 'scanner-score-total' });
     total.appendChild(el('td', { class: 'left' }, 'Score'));
     total.appendChild(el('td', { class: 'num' }, row.score.toFixed(1)));
-    total.appendChild(el('td', { class: 'left spread-why' }, `Rating: ${row.rating}.`));
+    total.appendChild(el('td', { class: 'left spread-why' }, `Rating: ${row.rating}. ${row.rating_reason}`));
     scoreBody.appendChild(total);
     scoreTable.appendChild(scoreBody);
     panel.appendChild(wide(detailSection('How the score was built', scoreTable)));
@@ -583,6 +721,23 @@
     actions.appendChild(el('span', { class: 'hint' }, 'Tests it against your Strategy settings, which may be stricter. This never places an order.'));
     panel.appendChild(actions);
     return panel;
+  }
+
+  /** One contract of this trade against each risk limit, from the backend's own limit checks. */
+  function riskImpactSection(row) {
+    if (!row.risk_impact) return null;
+    const rows = row.risk_impact.map((check) => {
+      const label = check.kind === 'ticker' || check.kind === 'sector' ? `In ${check.name}` : check.name;
+      const amount = check.kind === 'trade'
+        ? `${usd(check.with_trade)} max loss`
+        : `${usdWhole(check.open_before)} open, ${usdWhole(check.with_trade)} with this trade`;
+      const limit = check.limit === null
+        ? 'no limit: account value unknown'
+        : `limit ${usdWhole(check.limit)} (${check.limit_pct}%)${check.over ? ', OVER LIMIT' : ''}`;
+      return [label, `${amount}; ${limit}`];
+    });
+    return detailSection('Account risk impact, one contract', factsList(rows),
+      el('p', { class: 'hint' }, 'Measured by max loss. Going over a limit lowers the score and adds a warning; it never hides the trade.'));
   }
 
   function chartId(row) {
@@ -656,29 +811,47 @@
     });
   }
 
-  /* ------------------------------------------------------------ supporting sections */
+  /* ------------------------------------------------------------ behind the results */
+
+  /** A diagnostics section's title with a short count, so it can say something while closed. */
+  function setSummary(cardId, title, extra) {
+    const summary = $(cardId).querySelector('summary');
+    summary.textContent = extra ? `${title} (${extra})` : title;
+  }
+
+  function emptyNote(host, text) {
+    host.appendChild(el('p', { class: 'hint' }, text));
+  }
 
   function renderAlso(data) {
     const host = $('scanner-also');
     clear(host);
     const rows = data.also_considered || [];
-    $('scanner-also-card').hidden = !rows.length;
-    if (!rows.length) return;
+    setSummary('scanner-also-card', 'Also considered', rows.length ? rows.length.toLocaleString() : '');
+    if (!data.has_results) return emptyNote(host, 'Run a scan first.');
+    if (!rows.length) return emptyNote(host, 'No other ticker qualified. Other strikes on tickers already listed are left out.');
+    host.appendChild(el('p', { class: 'hint' }, 'Trades that qualified but were left off by the list size or the per-ticker and per-sector limits. One row per ticker and spread type.'));
     const table = el('table', { class: 'spreads-table' });
     const head = el('thead');
     const headRow = el('tr');
-    ['Trade', 'Expires', 'Credit', 'Chance of profit (est.)', 'Return on risk', 'Score', 'Why it is not listed'].forEach((h, i) => headRow.appendChild(el('th', { class: i === 0 || i === 6 ? 'left' : '' }, h)));
+    ['Trade', 'Expires', 'Credit', 'Chance of profit (est.)', 'Return on risk', 'Rating', 'Why it is not listed'].forEach((h, i) => headRow.appendChild(el('th', { class: i === 0 || i === 6 ? 'left' : '' }, h)));
     head.appendChild(headRow);
     table.appendChild(head);
     const body = el('tbody');
     for (const row of rows) {
       const tr = el('tr');
-      tr.appendChild(el('td', { class: 'left' }, `${row.ticker} ${row.strategy_label.toLowerCase()} ${strikeText(row)}`));
+      const trade = el('td', { class: 'left' }, `${row.ticker} ${strikeText(row)} `);
+      trade.appendChild(strategyBadge(row));
+      tr.appendChild(trade);
       tr.appendChild(el('td', { class: 'num' }, `${shortDay(row.expiry)}, ${row.dte} DTE`));
-      tr.appendChild(el('td', { class: 'num' }, usd(row.credit)));
+      const credit = el('td', { class: 'num' }, usd(row.credit));
+      credit.appendChild(el('div', { class: 'sub' }, `${pct(row.credit_pct_of_width)} of width`));
+      tr.appendChild(credit);
       tr.appendChild(el('td', { class: 'num' }, pct(row.pop_pct, 0)));
       tr.appendChild(el('td', { class: 'num' }, pct(row.ror_pct)));
-      tr.appendChild(el('td', { class: 'num' }, `${row.score.toFixed(0)}, ${row.rating}`));
+      const rating = el('td', { class: 'num' }, `${row.rating}, ${row.score.toFixed(0)}`);
+      setFormula(rating, row.rating_reason);
+      tr.appendChild(rating);
       tr.appendChild(el('td', { class: 'left spread-why' }, row.reason));
       body.appendChild(tr);
     }
@@ -698,12 +871,14 @@
     const host = $('scanner-rejected');
     clear(host);
     const r = data.rejected;
-    $('scanner-rejected-card').hidden = !r;
-    if (!r) return;
+    const spreadsRejected = r ? r.spread_reasons.reduce((sum, row) => sum + row.count, 0) : 0;
+    setSummary('scanner-rejected-card', 'Why trades were rejected', spreadsRejected ? `${spreadsRejected.toLocaleString()} spreads` : '');
+    if (!r) return emptyNote(host, 'Run a scan first.');
+    host.appendChild(el('p', { class: 'hint' }, 'Each spread is counted once, under the first hard filter it failed. Ranking and risk limits never appear here: they only reorder or warn.'));
     [
-      reasonList('Companies and ETFs not scanned', r.stock_reasons),
+      reasonList('Spreads that failed your filters', r.spread_reasons),
       reasonList('Spreads with unusable quotes', r.quote_reasons),
-      reasonList('Spreads that failed your rules', r.spread_reasons),
+      reasonList('Companies and ETFs not scanned', r.stock_reasons),
     ].filter(Boolean).forEach((node) => host.appendChild(node));
     if (r.spread_examples.length) {
       host.appendChild(el('h4', {}, 'Examples'));
@@ -715,45 +890,53 @@
     }
   }
 
-  function renderContext(data) {
-    const host = $('scanner-context');
+  function renderRisk(data) {
+    const host = $('scanner-risk');
     clear(host);
     const exposure = data.exposure;
+    const risk = riskSummary(exposure);
+    setSummary('scanner-risk-card', 'Your risk exposure', risk && risk.warn ? 'over a limit' : '');
+    if (!exposure) return emptyNote(host, 'Not available.');
     const usage = (row) => `${usdWhole(row.used)}${row.limit === null ? '' : ` of ${usdWhole(row.limit)} limit${row.over ? ', OVER LIMIT' : ''}`}`;
-    if (exposure) {
-      const rows = [
-        ['Account value', exposure.account_value === null ? 'Not known' : usdWhole(exposure.account_value), exposure.account_source],
-        ['Max loss, all open spreads', usage(exposure.total)],
-        ...exposure.tickers.map((row) => [`In ${row.name}`, usage(row)]),
-        ...exposure.sectors.map((row) => [`In ${row.name}`, usage(row)]),
-      ];
-      host.appendChild(detailSection('Your open spread risk', factsList(rows)));
-    }
-    if (data.market) {
-      host.appendChild(detailSection('Market right now', factsList([
-        ['SPY', data.market.spy],
-        ['QQQ', data.market.qqq],
-        ['VIX', data.market.vix],
-        ['Sectors in an uptrend', data.market.sectors_up.join(', ') || 'None'],
-        ['Sectors in a downtrend', data.market.sectors_down.join(', ') || 'None'],
-      ]), el('p', { class: 'hint' }, data.market.iv_rank_note)));
-    }
+    const rows = [
+      ['Account value', exposure.account_value === null ? 'Not known' : usdWhole(exposure.account_value), exposure.account_source],
+      ['Max loss, all open spreads', usage(exposure.total), null, 'neg'],
+      ...exposure.tickers.map((row) => [`In ${row.name}`, usage(row)]),
+      ...exposure.sectors.map((row) => [`In ${row.name}`, usage(row)]),
+    ];
+    host.appendChild(detailSection('Open credit spreads, by max loss', factsList(rows)));
+  }
+
+  function renderMarket(data) {
+    const host = $('scanner-market');
+    clear(host);
+    if (!data.market) return emptyNote(host, 'Run a scan first.');
+    host.appendChild(detailSection('Market right now', factsList([
+      ['SPY', data.market.spy],
+      ['QQQ', data.market.qqq],
+      ['VIX', data.market.vix],
+      ['Sectors in an uptrend', data.market.sectors_up.join(', ') || 'None'],
+      ['Sectors in a downtrend', data.market.sectors_down.join(', ') || 'None'],
+    ]), el('p', { class: 'hint' }, data.market.iv_rank_note)));
+  }
+
+  function renderTrack(data) {
+    const host = $('scanner-track');
+    clear(host);
     const track = data.track_record;
-    if (track) {
-      const rows = [
-        ['Trades recommended', track.recommended],
-        ['Later traded', track.traded],
-        ['Closed with a known result', track.closed],
-        ['Actual win rate', pct(track.actual_win_rate_pct)],
-        ['Average estimated chance of profit', pct(track.avg_estimated_pop_pct)],
-      ];
-      host.appendChild(detailSection('Scanner track record', factsList(rows), el('p', { class: 'hint' }, track.note)));
-    }
-    if (data.universe_sources) {
-      host.appendChild(detailSection('Where the companies come from', bullets(
-        data.universe_sources.map((s) => `${s.label}: ${s.count.toLocaleString()}${s.note ? `. ${s.note}` : ''}`)
-      )));
-    }
+    if (!track) return emptyNote(host, 'Not available.');
+    host.appendChild(detailSection('Recommendations and results', factsList([
+      ['Trades recommended', track.recommended],
+      ['Later traded', track.traded],
+      ['Closed with a known result', track.closed],
+      ['Actual win rate', pct(track.actual_win_rate_pct)],
+      ['Average estimated chance of profit', pct(track.avg_estimated_pop_pct)],
+    ]), el('p', { class: 'hint' }, track.note)));
+  }
+
+  function renderHow(data) {
+    const host = $('scanner-how');
+    clear(host);
     const how = el('ul', { class: 'hint-list' });
     for (const c of data.score_categories) {
       const li = el('li');
@@ -762,9 +945,35 @@
       how.appendChild(li);
     }
     const ratings = data.ratings.map((r) => `${r.rating} from ${r.min_score}`).join(', ');
-    host.appendChild(detailSection('How scoring works', how, el('p', { class: 'hint' },
-      `${ratings}; below that is rejected. Penalties for earnings, poor liquidity and what you already hold come off the total, and some problems cap the rating however high the score. The score ranks trades by fixed rules; it has not been shown to predict results.`
-    )));
+    host.appendChild(wide(detailSection('Three separate steps', bullets([
+      'Hard filters decide whether a spread qualifies at all. Failing one rejects it.',
+      'The list is ordered by rating, then by whether the expiration is inside your preferred DTE range, then by score: the seven parts below, less penalties for earnings, thin markets and what you already hold.',
+      'Rating caps hold a trade at Good or Watch for a problem the score could hide, such as old quotes or earnings inside the trade. They never change the trade\'s numbers. The list sorts by rating first, so a trade held at Watch never sits above a Good one, whatever its score.',
+    ]))));
+    host.appendChild(wide(detailSection('Score, out of 100', how, el('p', { class: 'hint' },
+      `${ratings}; below that is rejected. The score ranks trades by fixed rules; it has not been shown to predict results.`
+    ))));
+  }
+
+  function renderCoverage(data) {
+    const host = $('scanner-coverage');
+    clear(host);
+    const s = data.scan;
+    if (!s.last_scan_at) return emptyNote(host, 'Run a scan first.');
+    const counts = [
+      ['Tickers looked at', s.universe_size],
+      ['Passed the stock screen', s.stocks_passed],
+      ['Stocks and ETFs scanned', s.underlyings_scanned],
+      ['Option chains read', s.chains_fetched],
+      ['Spreads checked', data.evaluated],
+      ['Qualified', data.qualified],
+    ].map(([name, value]) => [name, value === undefined || value === null ? null : value.toLocaleString()]);
+    host.appendChild(detailSection('This scan', factsList(counts), el('p', { class: 'hint' }, `Data: ${s.data_source}. ${s.verify_note || ''}`)));
+    if (data.universe_sources) {
+      host.appendChild(detailSection('Where the companies come from', bullets(
+        data.universe_sources.map((src) => `${src.label}: ${src.count.toLocaleString()}${src.note ? `. ${src.note}` : ''}`)
+      )));
+    }
   }
 
   /* ------------------------------------------------------------ page */
@@ -774,10 +983,15 @@
     if (!data) return;
     renderFilters(data);
     renderStatus(data);
+    renderSummary(data);
     renderTop(data);
     renderAlso(data);
     renderRejected(data);
-    renderContext(data);
+    renderRisk(data);
+    renderMarket(data);
+    renderTrack(data);
+    renderHow(data);
+    renderCoverage(data);
     if (typeof applySearchFilter === 'function') applySearchFilter();
   }
 

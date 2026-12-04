@@ -494,9 +494,12 @@ class TestEveryTooltipUsesTheSharedLayout(unittest.TestCase):
     def test_readouts_and_pinned_text_tips_render_through_tiplayout(self):
         self.assertIn("TipLayout.render(formula)", self.body("renderTooltip"))
         self.assertIn("TipLayout.renderSpec(spec)", self.body("renderTipSpec"))
-        pin = self.body("pinTooltip")
-        self.assertIn("renderTipSpec(tip.spec)", pin)
-        self.assertIn("renderTooltip('', [], tip.text)", pin)
+        # Hover and T both draw a tip through the one `renderTip`.
+        render_tip = self.body("renderTip")
+        self.assertIn("renderTipSpec(tip.spec)", render_tip)
+        self.assertIn("renderTooltip('', [], tip.text)", render_tip)
+        self.assertIn("renderTip(tip)", self.body("pinTooltip"))
+        self.assertIn("renderTip(tip)", self.body("showHoverTip"))
         self.assertNotIn("tt-text", self.js)
 
     def test_no_tooltip_text_relies_on_preserved_whitespace(self):
@@ -512,6 +515,99 @@ class TestEveryTooltipUsesTheSharedLayout(unittest.TestCase):
     def test_tiplayout_loads_before_app_js(self):
         html = _read("index.html")
         self.assertLess(html.index('<script src="/tiplayout.js"></script>'), html.index('<script src="/app.js"></script>'))
+
+
+@unittest.skipIf(sync_playwright is None, "Playwright is not installed")
+class TestHoverAndLock(HostedModeTestCase):
+    """The real dashboard in Chromium: hover opens a tip, T locks it, T or Esc
+    closes it, and nothing else opens while it is locked."""
+
+    def setUp(self):
+        super().setUp()
+        try:
+            playwright = sync_playwright().start()
+            self.addCleanup(playwright.stop)
+            browser = playwright.chromium.launch()
+        except Exception as error:  # pragma: no cover - missing browser build
+            raise unittest.SkipTest(f"Chromium is not available: {error}")
+        self.addCleanup(browser.close)
+        self.page = browser.new_page(viewport={"width": 1280, "height": 900})
+        self.page.goto(self.base_url + "/")
+        self.page.wait_for_function("typeof pinTooltip === 'function'")
+        # Two tipped elements far apart, one with a child, and one with none.
+        self.page.evaluate(
+            """() => {
+                const add = (id, top, tip) => {
+                  const node = document.createElement('div');
+                  node.id = id;
+                  node.style.cssText = `position:fixed;left:20px;top:${top}px;width:120px;height:40px;z-index:70`;
+                  if (tip) node.title = tip;
+                  document.body.appendChild(node);
+                  return node;
+                };
+                add('tip-a', 100, 'Alpha tip').appendChild(document.createElement('span')).id = 'tip-a-child';
+                add('tip-b', 300, 'Bravo tip');
+                add('no-tip', 500, '');
+            }"""
+        )
+        self.page.wait_for_function("document.getElementById('tip-a').dataset.tip === 'Alpha tip'")
+
+    def hover(self, element_id: str):
+        box = self.page.locator(f"#{element_id}").bounding_box()
+        self.page.mouse.move(box["x"] + 10, box["y"] + 10)
+
+    def state(self) -> dict:
+        return self.page.evaluate(
+            """() => {
+                const tip = document.getElementById('tooltip');
+                return { open: tip.classList.contains('on'), locked: tip.classList.contains('pinned'), text: tip.textContent };
+            }"""
+        )
+
+    def test_hover_opens_and_leaving_closes(self):
+        self.hover("tip-a")
+        state = self.state()
+        self.assertTrue(state["open"])
+        self.assertFalse(state["locked"])
+        self.assertIn("Alpha tip", state["text"])
+        self.hover("tip-b")
+        self.assertIn("Bravo tip", self.state()["text"])
+        self.hover("no-tip")
+        self.assertFalse(self.state()["open"])
+
+    def test_t_locks_and_other_tips_do_not_open(self):
+        self.hover("tip-a")
+        self.page.keyboard.press("t")
+        self.assertTrue(self.state()["locked"])
+        self.hover("tip-b")
+        self.hover("no-tip")
+        state = self.state()
+        self.assertTrue(state["open"] and state["locked"])
+        self.assertIn("Alpha tip", state["text"])
+        self.page.keyboard.press("t")
+        self.assertFalse(self.state()["open"])
+        # The closed tip doesn't spring back while still over its element...
+        self.hover("tip-a")
+        self.hover("tip-a-child")
+        self.assertFalse(self.state()["open"])
+        # ...but another element's tip opens as usual.
+        self.hover("tip-b")
+        self.assertIn("Bravo tip", self.state()["text"])
+
+    def test_escape_closes_locked_and_hover_tips(self):
+        self.hover("tip-a")
+        self.page.keyboard.press("t")
+        self.page.keyboard.press("Escape")
+        self.assertFalse(self.state()["open"])
+        self.hover("tip-b")
+        self.assertTrue(self.state()["open"])
+        self.page.keyboard.press("Escape")
+        self.assertFalse(self.state()["open"])
+
+    def test_t_with_nothing_under_the_pointer_does_nothing(self):
+        self.hover("no-tip")
+        self.page.keyboard.press("t")
+        self.assertFalse(self.state()["open"])
 
 
 class TestTipLayoutIsServed(HostedModeTestCase):

@@ -1362,7 +1362,7 @@ tr.detail > td {
   opacity: 1;
 }
 
-/* Pinned (opened with T) stays until T again, so it takes the pointer -- the
+/* Pinned (locked with T) stays until T or Esc, so it takes the pointer -- the
    reader can scroll it and select its text -- and reads larger. The readout
    that follows the mouse over a chart must not, or it would block the chart. */
 #tooltip.pinned {
@@ -1385,7 +1385,7 @@ tr.detail > td {
 }
 
 #tooltip.pinned::after {
-  content: 'Press T to close';
+  content: 'Press T or Esc to close';
   font-size: 11px;
 }
 
@@ -3205,6 +3205,261 @@ body.presentation .wrap {
   margin-top: 6px;
 }
 
+/* Credit Spreads: Open spreads, one compact card per spread. Status is
+   always in words; colour only reinforces it. Nothing here scrolls sideways:
+   grids collapse to fewer columns on narrow screens. */
+.open-spread-list {
+  display: grid;
+  gap: 10px;
+}
+
+.open-spread-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  min-width: 0;
+}
+
+.spread-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 6px 12px;
+}
+
+.spread-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.spread-title {
+  font-size: 15px;
+  font-weight: 640;
+}
+
+.spread-sub {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.spread-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.spread-quote-status {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.spread-quote-status.q-unreliable,
+.spread-quote-status.q-missing {
+  color: var(--critical);
+  font-weight: 600;
+}
+
+.spread-quote-status.q-stale {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.spread-reason {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin: 6px 0 0;
+}
+
+.spread-primary-metrics,
+.spread-exit-plan {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+
+.spread-primary-metrics {
+  padding: 12px 0 10px;
+}
+
+.spread-exit-plan {
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+
+.spread-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.spread-metric-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.spread-metric strong {
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.spread-primary-metrics .spread-metric strong {
+  font-size: 20px;
+}
+
+/* Unrealized P/L is the card's headline number. */
+.spread-primary-metrics .spread-metric.is-pl strong {
+  font-size: 22px;
+}
+
+.spread-metric strong.muted {
+  color: var(--text-muted);
+}
+
+.spread-metric-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.spread-warnings ul {
+  list-style: none;
+  margin: 0;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.spread-warnings li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.spread-sev {
+  flex: none;
+  min-width: 6.5ch;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.spread-warnings .sev-alert .spread-sev {
+  color: var(--critical);
+}
+
+.spread-warnings .sev-warning .spread-sev {
+  color: var(--warning);
+}
+
+.spread-warnings .sev-good .spread-sev {
+  color: var(--success-text);
+}
+
+.spread-details,
+.spread-trades {
+  border-top: 1px solid var(--border);
+  padding: 6px 0 0;
+  margin-top: 4px;
+}
+
+.spread-section-title {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.spread-details-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 6px 16px;
+  margin: 8px 0 4px;
+}
+
+.spread-details-grid dt {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.spread-details-grid dd {
+  margin: 0;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* Trades wrap inside the card rather than forcing a sideways scroll. */
+.spread-trades-table {
+  width: 100%;
+  margin-top: 6px;
+}
+
+.spread-trades-table th,
+.spread-trades-table td {
+  white-space: normal;
+}
+
+@media (max-width: 600px) {
+  .spread-primary-metrics,
+  .spread-exit-plan {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .spread-action {
+    justify-content: flex-start;
+  }
+
+  .spread-details-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  /* Each fill becomes a small block of label/value pairs. */
+  .spread-trades-table thead {
+    display: none;
+  }
+
+  .spread-trades-table,
+  .spread-trades-table tbody,
+  .spread-trades-table tr {
+    display: block;
+  }
+
+  .spread-trades-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 12px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .spread-trades-table td,
+  .spread-trades-table td.num,
+  .spread-trades-table td.left {
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 0;
+    border: none;
+    text-align: right;
+  }
+
+  .spread-trades-table td::before {
+    content: attr(data-label);
+    color: var(--text-secondary);
+    font-size: 12px;
+    text-align: left;
+  }
+}
+
 /* Credit Spreads: Top Opportunities. */
 .scanner-controls {
   display: flex;
@@ -3237,6 +3492,27 @@ body.presentation .wrap {
 
 .scanner-row:hover td,
 .scanner-row:focus-visible td {
+  background: var(--accent-soft);
+}
+
+/* An opened trade: the row, its note line and its analysis share one tint
+   and an accent bar on the left, with no lines between them, so they read
+   as one block. The block ends with a normal row border. */
+.scanner-table tr.is-open > td {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  border-bottom: none;
+}
+
+.scanner-table tr.is-open > td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.scanner-table tr.scanner-detail-row.is-open > td {
+  border-bottom: 1px solid var(--gridline);
+}
+
+.scanner-table tr.scanner-row.is-open:hover > td,
+.scanner-table tr.scanner-row.is-open:focus-visible > td {
   background: var(--accent-soft);
 }
 
@@ -3340,8 +3616,192 @@ body.presentation .wrap {
   gap: 10px;
 }
 
+.scanner-controls .hint {
+  align-self: center;
+  margin: 0;
+}
+
+/* Level 1: a compact strip of what matters before reading the list. */
+.scanner-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+
+.scanner-summary:empty {
+  display: none;
+}
+
+.scanner-stat {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  min-width: 0;
+}
+
+.scanner-stat .label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.scanner-stat .value {
+  font-size: 17px;
+  font-weight: 620;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.scanner-stat .foot {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+/* The words in .foot carry the meaning; the border only reinforces it. */
+.scanner-stat.warn {
+  border-color: var(--warning);
+}
+
+.scanner-rank {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.scanner-note + .scanner-note {
+  margin-top: 1px;
+}
+
+/* "Check first": red for a risk to the trade, amber for missing data. The
+   label and the sentence carry the meaning; colour reinforces it. */
+.scanner-note.risk {
+  color: var(--critical);
+}
+
+.scanner-note.data strong {
+  color: var(--warning);
+}
+
+/* Spread type: blue for bull puts, orange for bear calls (green and red are
+   kept for profit and loss), with an arrow so the two differ by more than colour. */
+.strategy-badge {
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.strategy-badge.bull-put {
+  color: var(--series-1);
+  border-color: var(--series-1);
+  background: color-mix(in srgb, var(--series-1) 12%, transparent);
+}
+
+.strategy-badge.bear-call {
+  color: var(--series-2);
+  border-color: var(--series-2);
+  background: color-mix(in srgb, var(--series-2) 12%, transparent);
+}
+
+/* Old or untimed quotes: the row stays readable but steps back; the Status
+   column says "Not actionable" in words. Profit and loss keep their colours. */
+.scanner-row.stale td:not(.pos):not(.neg),
+.spread-detail.stale td {
+  color: var(--text-muted);
+}
+
+/* Level 2: settings, one collapsible group per kind of rule. */
+.scanner-settings {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.scanner-settings > summary,
+.scanner-filter-group > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.scanner-legend {
+  margin: 8px 0;
+}
+
 .scanner-filter-group {
   margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.scanner-filter-group > .hint {
+  margin: 4px 0 0;
+}
+
+.scanner-group-title {
+  margin-right: 8px;
+}
+
+.scanner-tag {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 6px;
+  vertical-align: 1px;
+}
+
+.scanner-changed {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--accent);
+  margin-left: 8px;
+}
+
+.scanner-divider {
+  flex-basis: 100%;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+}
+
+/* Diagnostics: closed by default, out of the list's way. */
+.scanner-diagnostics {
+  margin-top: 16px;
+}
+
+.scanner-diagnostics > h3 {
+  font-size: 13px;
+  font-weight: 640;
+  margin: 0 0 6px;
+}
+
+.scanner-diagnostics > details {
+  border-top: 1px solid var(--border);
+  padding: 6px 0;
+}
+
+.scanner-diagnostics > details > summary {
+  font-size: 13px;
+  color: var(--text-primary);
+  margin-bottom: 0;
+}
+
+.scanner-diagnostics > details[open] > summary {
+  margin-bottom: 8px;
 }
 
 #spreads-tracked-section > summary {

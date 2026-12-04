@@ -1230,28 +1230,55 @@
             Click a row for the full analysis. Guidance only; nothing here places a trade.
           </p>
           <div class="scanner-controls">
-            <button class="toggle" type="button" id="scanner-run">Run scan now</button>
+            <button class="primary" type="button" id="scanner-run">Run scan now</button>
             <button class="toggle" type="button" id="scanner-refresh">Refresh top opportunities</button>
+            <span class="hint">A full scan reads the whole market and takes a while. Refresh only rechecks the quotes behind the top trades.</span>
           </div>
           <div id="scanner-status" role="status"></div>
-          <details class="spreads-notes" id="scanner-filters">
-            <summary>Filters and settings</summary>
-            <div id="scanner-filter-groups"></div>
+          <div id="scanner-summary" class="scanner-summary"></div>
+          <details class="scanner-settings" id="scanner-filters">
+            <summary>Filters and settings <span class="scanner-changed" id="scanner-filters-changed"></span></summary>
+            <ul class="hint-list scanner-legend">
+              <li><strong>Hard filter</strong>: a spread that fails one is rejected and counted under "Why trades were rejected".</li>
+              <li><strong>Ranking</strong>: decides the order of spreads that qualify. Never rejects one.</li>
+              <li><strong>Risk limit</strong>: going over adds a warning and lowers the score. Never hides a trade.</li>
+              <li><strong>New scan</strong>: the setting changes what gets downloaded, so it applies on the next scan. Every other setting updates the list right away.</li>
+            </ul>
             <div id="scanner-settings-warnings"></div>
+            <div id="scanner-filter-groups"></div>
           </details>
           <div id="scanner-top"></div>
-          <details class="spreads-notes" id="scanner-also-card" hidden>
-            <summary>Also considered</summary>
-            <div id="scanner-also"></div>
-          </details>
-          <details class="spreads-notes" id="scanner-rejected-card" hidden>
-            <summary>Why trades were rejected</summary>
-            <div id="scanner-rejected"></div>
-          </details>
-          <details class="spreads-notes">
-            <summary>Your risk, the market, and how scoring works</summary>
-            <div id="scanner-context" class="scanner-detail"></div>
-          </details>
+          <div class="scanner-diagnostics">
+            <h3>Behind the results</h3>
+            <details class="spreads-notes" id="scanner-also-card">
+              <summary>Also considered</summary>
+              <div id="scanner-also"></div>
+            </details>
+            <details class="spreads-notes" id="scanner-rejected-card">
+              <summary>Why trades were rejected</summary>
+              <div id="scanner-rejected"></div>
+            </details>
+            <details class="spreads-notes" id="scanner-risk-card">
+              <summary>Your risk exposure</summary>
+              <div id="scanner-risk" class="scanner-detail"></div>
+            </details>
+            <details class="spreads-notes" id="scanner-market-card">
+              <summary>Market and sector conditions</summary>
+              <div id="scanner-market" class="scanner-detail"></div>
+            </details>
+            <details class="spreads-notes" id="scanner-track-card">
+              <summary>Scanner track record</summary>
+              <div id="scanner-track" class="scanner-detail"></div>
+            </details>
+            <details class="spreads-notes" id="scanner-how-card">
+              <summary>How scoring works</summary>
+              <div id="scanner-how" class="scanner-detail"></div>
+            </details>
+            <details class="spreads-notes" id="scanner-coverage-card">
+              <summary>Ticker universe and scan coverage</summary>
+              <div id="scanner-coverage" class="scanner-detail"></div>
+            </details>
+          </div>
           <details class="card-subsection" id="spreads-tracked-section">
             <summary>Your tracked underlyings</summary>
             <p class="hint">Every spread on the tickers in Strategy settings, tested against those rules.</p>
@@ -1282,8 +1309,9 @@
             <li><strong>Loss trigger</strong>: original credit × loss multiple. A prompt to review, not a guaranteed exit price.</li>
             <li><strong>Time exit</strong>: expiration minus the time-exit DTE.</li>
             <li><strong>Action priority</strong>: past expiration, one leg open, profit target, loss trigger, time exit, short strike under pressure.</li>
+            <li><strong>Quote</strong>: a closing cost above the spread width, below $0 or from a broken quote fails the check, and P/L is not shown. Every other condition that applies is listed under the exit plan.</li>
           </ul>
-          <div id="spreads-open" style="overflow-x: auto"></div>
+          <div id="spreads-open"></div>
         </section>
 
         <section class="card" id="spreads-recommendations-card" style="margin-bottom: var(--gap)">

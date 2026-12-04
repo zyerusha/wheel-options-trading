@@ -1,6 +1,6 @@
 """Fidelity's combined, multi-account transaction-history export (an
 "Accounts_History.csv"-style download) is not supported yet -- see
-docs/DESIGN.md, "Account folders". These tests guard the interim protection:
+docs/ingest.md, "File kinds and modules". These tests guard the interim protection:
 such a file must never be silently imported (its column names don't match
 this parser's expected header, so every dollar amount would come out zero),
 and its presence must be surfaced rather than just vanish from discovery with

@@ -1,7 +1,7 @@
 """Multi-account discovery and the "Combined" aggregate view.
 
 Fidelity transaction-history exports carry no account column (see
-``docs/DESIGN.md``, "Combining exports"), so the only reliable way to tell two
+``docs/ingest.md``, "Merging overlapping exports"), so the only reliable way to tell two
 accounts' trades apart is to keep their files apart on disk. Each immediate
 subdirectory of ``data/`` is therefore treated as one account's own files --
 its transaction history *and* its Portfolio Positions snapshots -- and gets its

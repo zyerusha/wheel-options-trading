@@ -504,17 +504,25 @@ const tooltip = $('tooltip');
 
 /* One tooltip for the whole page, in two states:
  *
- * - Readout: a chart's hover readout, following the mouse and gone when it
- *   leaves the mark, so scanning a chart stays quick.
- * - Pinned: opened by pressing T over anything that has a tip (or over a
- *   chart readout, which freezes it), larger text, and it stays until T is
- *   pressed again.
+ * - Hover: the tip of whatever the pointer is over, following the mouse and
+ *   gone when it leaves. Text tips and tip cards come from `nearestTip`; a
+ *   chart mark shows its own readout (`showTooltip`), which takes precedence
+ *   while the pointer is on the mark.
+ * - Pinned: pressing T keeps the open hover tip (or opens the tip under the
+ *   pointer / focus), in larger text, until T is pressed again.
  *   While pinned nothing else opens, moves or hides it.
  *
- * Plain text tips never pop up on hover at all: the browser's own title
- * tooltip cuts long text off with "...", so it is switched off everywhere
- * (see `adoptTitles`) and those tips only open with T. */
+ * The browser's own title tooltip cuts long text off with "...", so it is
+ * switched off everywhere (see `adoptTitles`) and this one is used instead. */
 let tooltipPinned = false;
+// What the unpinned tooltip is showing: null (hidden), 'readout' (a chart
+// mark's readout) or 'text' (a `nearestTip` tip, whose element is
+// `hoverTipHost`, so moving between its children doesn't re-render it).
+let hoverTipSource = null;
+let hoverTipHost = null;
+// The element whose pinned tip T just closed: it doesn't reopen on hover
+// until the pointer has moved off it, or closing would look like nothing.
+let dismissedTipHost = null;
 // Where the pointer is, so T knows what it is over and where to open.
 let hoveredNode = null;
 let lastPointer = { clientX: 0, clientY: 0 };
@@ -567,7 +575,40 @@ function showTooltip(event, title, rows, formula) {
   if (tooltipPinned) return;
   renderTooltip(title, rows, formula);
   tooltip.classList.add('on');
+  hoverTipSource = 'readout';
+  hoverTipHost = null;
   moveTooltip(event);
+}
+
+/** Draw a `nearestTip` result (card, spec or text) into the page tooltip. */
+function renderTip(tip) {
+  if (tip.card) {
+    clear(tooltip);
+    tooltip.appendChild(tipCardNode(tip.card));
+    tooltip.classList.add('card');
+  } else if (tip.spec) {
+    renderTipSpec(tip.spec);
+  } else {
+    renderTooltip('', [], tip.text);
+  }
+}
+
+/** Show the tip of the element under the pointer (unless pinned, or a chart
+ * readout is showing), or hide the hover tip when it has none. */
+function showHoverTip(event) {
+  if (tooltipPinned || hoverTipSource === 'readout') return;
+  const tip = nearestTip(event.target);
+  if (!tip || tip.host !== dismissedTipHost) dismissedTipHost = null;
+  if (!tip || dismissedTipHost) {
+    if (hoverTipSource === 'text') hideTooltip();
+    return;
+  }
+  if (hoverTipSource === 'text' && tip.host === hoverTipHost) return;
+  renderTip(tip);
+  tooltip.classList.add('on');
+  hoverTipSource = 'text';
+  hoverTipHost = tip.host;
+  placeTooltip(event);
 }
 
 /** Position the tooltip next to `event`'s point, flipped to stay on screen. */
@@ -586,26 +627,22 @@ function moveTooltip(event) {
 }
 
 function hideTooltip() {
-  if (!tooltipPinned) tooltip.classList.remove('on');
+  if (tooltipPinned) return;
+  tooltip.classList.remove('on');
+  hoverTipSource = null;
+  hoverTipHost = null;
 }
 
-/** Pin what is under the pointer: the open chart readout, else its tip card
- * or text tip. */
+/** Pin the open tooltip as it is, else open and pin the tip under the
+ * pointer (or the focused element). */
 function pinTooltip() {
   if (tooltipPinned) return;
   if (!tooltip.classList.contains('on')) {
     const tip = nearestTip(hoveredNode || document.activeElement);
     if (!tip) return;
-    if (tip.card) {
-      clear(tooltip);
-      tooltip.appendChild(tipCardNode(tip.card));
-      tooltip.classList.add('card');
-    } else if (tip.spec) {
-      renderTipSpec(tip.spec);
-    } else {
-      renderTooltip('', [], tip.text);
-    }
+    renderTip(tip);
     tooltip.classList.add('on');
+    hoverTipHost = tip.host;
   }
   tooltipPinned = true;
   tooltip.classList.add('pinned');
@@ -614,7 +651,10 @@ function pinTooltip() {
 }
 
 function dismissTooltip() {
+  dismissedTipHost = hoverTipHost;
   tooltipPinned = false;
+  hoverTipSource = null;
+  hoverTipHost = null;
   tooltip.classList.remove('on', 'pinned', 'card');
 }
 
@@ -634,10 +674,19 @@ tooltip.addEventListener(
 const isTypingTarget = (node) =>
   !!node && (node.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(node.tagName));
 
-// T toggles: opens the tip under the pointer, or closes the open one. Ignored
-// while typing in a field and with Ctrl/Alt/Cmd, so it never steals a letter
-// or a browser shortcut.
+// T toggles: pins the open tip (or the one under the pointer), or closes the
+// pinned one. Ignored while typing in a field and with Ctrl/Alt/Cmd, so it
+// never steals a letter or a browser shortcut. Esc closes whatever tooltip is
+// open, pinned or not; it isn't consumed, so dialogs still get their Esc.
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    if (tooltipPinned) dismissTooltip();
+    else if (hoverTipSource === 'text') {
+      dismissedTipHost = hoverTipHost;
+      hideTooltip();
+    } else hideTooltip();
+    return;
+  }
   const isT = event.key === 't' || event.key === 'T';
   if (!isT || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
   if (isTypingTarget(event.target)) return;
@@ -645,15 +694,31 @@ document.addEventListener('keydown', (event) => {
   else pinTooltip();
 });
 
+// Runs before the target's own `pointerenter`, so a chart mark's readout
+// still replaces any text tip from an element around it.
 document.addEventListener('pointerover', (event) => {
   hoveredNode = event.target;
+  showHoverTip(event);
 });
 document.addEventListener('pointermove', (event) => {
   lastPointer = { clientX: event.clientX, clientY: event.clientY };
+  if (hoverTipSource === 'text') moveTooltip(event);
 });
 document.addEventListener('pointerout', (event) => {
-  if (!event.relatedTarget) hoveredNode = null; // left the window
+  if (event.relatedTarget) return;
+  // Left the window.
+  hoveredNode = null;
+  if (hoverTipSource === 'text') hideTooltip();
 });
+// The page moving under a fixed tooltip would leave it pointing at the wrong
+// thing; the next pointer move over a tip opens it again.
+document.addEventListener(
+  'scroll',
+  () => {
+    if (hoverTipSource === 'text') hideTooltip();
+  },
+  true
+);
 
 /** Attach hover + keyboard focus to a mark, with the same readout for both. */
 function attachTip(node, title, rows, formula) {
@@ -737,13 +802,16 @@ function setTipSpec(node, spec) {
   if (spec) tipSpecs.set(node, spec);
 }
 
-/** The nearest tip at or above `start`: `{card}`, `{spec}` or `{text}`, else null. */
+/** The nearest tip at or above `start`: `{card}`, `{spec}` or `{text}`, plus
+ * the element carrying it as `host`, else null. Nothing inside the tooltip
+ * itself counts. */
 function nearestTip(start) {
+  if (start && tooltip.contains(start)) return null;
   for (let node = start; node && node !== document; node = node.parentNode) {
-    if (node.nodeType !== Node.ELEMENT_NODE || node === tooltip) continue;
-    if (tipCards.has(node)) return { card: tipCards.get(node) };
-    if (tipSpecs.has(node)) return { spec: tipSpecs.get(node) };
-    if (node.dataset && node.dataset.tip) return { text: node.dataset.tip };
+    if (node.nodeType !== Node.ELEMENT_NODE) continue;
+    if (tipCards.has(node)) return { card: tipCards.get(node), host: node };
+    if (tipSpecs.has(node)) return { spec: tipSpecs.get(node), host: node };
+    if (node.dataset && node.dataset.tip) return { text: node.dataset.tip, host: node };
   }
   return null;
 }
@@ -1099,7 +1167,7 @@ function crosshairLayer(svg, group, geom, rows, xOf, { onIndex, onLeave, label }
 // pixel), but a hairline yellow band plus a legend row still beats a blank
 // space the reader can't reconcile. Yellow (`--series-4`) sits ABOVE put
 // collateral so it never touches the orange idle-shares band -- the one weak
-// colour pair the palette was validated against (see docs/DESIGN.md). A band
+// colour pair the palette was validated against (see docs/frontend.md, Styling). A band
 // that rounds to $0 draws nothing and is dropped from the legend too, so the
 // two always agree.
 const CAPITAL_BANDS = [
@@ -1831,7 +1899,7 @@ function drawCapital(points, netWorth) {
 /* ----------------------------------------- chart: wheel-state snapshot donut */
 
 // One ring, one wedge per leaf capital component, in wheel-phase order. Colour
-// is bound to the phase (docs/DESIGN.md's shared vocabulary), so the two
+// is bound to the phase (docs/frontend.md's shared colour vocabulary), so the two
 // "Covered-call shares" components read as one group by shared hue + adjacency
 // -- no second ring needed to bracket them. `estimate: true` means the dollar
 // figure is a strike-based stand-in, drawn faded. `synthetic` components (Cash,
@@ -2519,7 +2587,7 @@ function weeklyWheelPl(rows, pnlSeries) {
  * point of showing both: it is what separates "cash is coming in" from "the
  * wheel is actually profitable," which is what decides whether this can be
  * relied on as real monthly income. See the dashboard's explanation for the
- * full mechanics (also in docs/DESIGN.md).
+ * full mechanics (also in docs/metrics.md).
  *
  * Two reference lines, averaged over every month `rows` shows (the same
  * selected-range summary `renderCashFlowTiles`'s "Avg monthly income" tile

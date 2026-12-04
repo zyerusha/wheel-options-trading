@@ -9,6 +9,8 @@ per spread (one contract of each leg) unless a name says otherwise:
 
 * Credit = short bid - long ask, the conservative price; every metric uses it.
   The midpoint credit is shown as an estimate.
+* Credit / width = credit / width x 100, a hard filter of its own. It is not
+  return on risk: $1.00 on a $5 spread is 20% of the width but 25% on risk.
 * Return on risk = credit / (width - credit). Annualized = that x 365 / DTE
   (simple, not compounded; the same annualizing as the open-position Ann. Yield).
 * Chance of profit = Black-Scholes chance of finishing past the breakeven from
@@ -58,6 +60,7 @@ from wheel.creditspreads import (
     _strike,
     _usd,
     breakeven,
+    credit_pct_of_width,
     loss_trigger_debit,
     market_context,
     max_loss_per_contract,
@@ -76,7 +79,7 @@ from wheel.pricezones import RESISTANCE, SUPPORT, analyze, simple_moving_average
 
 # Bumped when /api/spreads/opportunities changes a field the page reads. Must
 # match SCANNER_API_VERSION in spreadscanner.js.
-SCANNER_API_VERSION = 1
+SCANNER_API_VERSION = 2
 
 BOTH = "BOTH"
 ETF_ONLY = "ETF"
@@ -129,6 +132,15 @@ GOOD_CAP_MIN_LIQUIDITY = 50.0
 # Expected value worse than this share of max loss means the premium doesn't
 # pay for the risk, however high the score.
 GOOD_CAP_MIN_EV_PCT_OF_RISK = -8.0
+
+# Warnings about missing data rather than a known risk to the trade. Every other
+# warning (earnings inside the trade, limits, holdings, correlation, sector
+# crowding) is a risk.
+NO_EARNINGS_DATE_WARNING = "No earnings date on file, so one could fall before this expiration."
+NO_OPEN_INTEREST_WARNING = "Open interest isn't reported on a leg, so how easily it trades is uncertain."
+DATA_GAP_WARNINGS = frozenset({NO_EARNINGS_DATE_WARNING, NO_OPEN_INTEREST_WARNING})
+ATTENTION_RISK = "risk"
+ATTENTION_DATA = "data"
 
 PENALTY_EARNINGS_IN_WINDOW = 15.0
 PENALTY_EARNINGS_UNKNOWN = 3.0
@@ -187,12 +199,14 @@ class ScannerSettings:
     # Hard filters: a spread failing one is rejected, with the reason shown.
     strategy: str = BOTH
     asset_class: str = BOTH
-    min_pop_pct: float = 60.0
-    min_ror_pct: float = 8.0
+    min_pop_pct: float = 70.0
+    min_ror_pct: float = 20.0
     min_annualized_ror_pct: float = 50.0
-    delta_min: float = 0.10
+    delta_min: float = 0.15
     delta_max: float = 0.25
     min_credit: float = 0.20
+    # 0 turns it off: every spread with a credit clears 0%.
+    min_credit_width_pct: float = 25.0
     max_width: float = 20.0
     min_liquidity: float = 30.0
     min_open_interest: int = 50
@@ -210,7 +224,7 @@ class ScannerSettings:
     max_ticker_pct: float = 5.0
     max_sector_pct: float = 10.0
     # Market data: these decide what gets downloaded, so they need a new scan.
-    dte_min: int = 25
+    dte_min: int = 7
     dte_max: int = 60
     min_price: float = 20.0
     max_price: float = 500.0
@@ -314,6 +328,7 @@ _NUMBER_FIELDS: dict[str, tuple[str, float, float, bool, str, float]] = {
     "delta_min": ("delta_min", 1, 50, False, "Lowest short delta", 100.0),
     "delta_max": ("delta_max", 1, 50, False, "Highest short delta", 100.0),
     "min_credit": ("min_credit", 0, 50, False, "Minimum credit", 1.0),
+    "min_credit_width": ("min_credit_width_pct", 0, 99, False, "Minimum credit / width", 1.0),
     "max_width": ("max_width", 0.5, 100, False, "Maximum width", 1.0),
     "min_liquidity": ("min_liquidity", 0, 100, False, "Minimum liquidity", 1.0),
     "min_oi": ("min_open_interest", 0, 100000, True, "Minimum open interest", 1.0),
@@ -596,6 +611,10 @@ class RawSpread:
     @property
     def breakeven(self) -> float:
         return breakeven(self.strategy, self.short.strike, self.credit)
+
+    @property
+    def credit_pct_of_width(self) -> float:
+        return credit_pct_of_width(self.credit, self.width)
 
     @property
     def return_on_risk_pct(self) -> float:
@@ -963,6 +982,9 @@ class ScoredSpread:
     earnings_in_window: bool
     warnings: tuple[str, ...]
     quote: tuple[str, float | None]
+    # The rating the score alone earns, and the cap reason that lowered it (None if no cap did).
+    uncapped_rating: str | None = None
+    binding_cap: str | None = None
 
 
 def earnings_inside(u: Underlying, raw: RawSpread, today: date) -> bool:
@@ -983,6 +1005,46 @@ def rate(score: float, min_score: float, caps: Sequence[str]) -> str:
     return RATING_ORDER[min(RATING_ORDER.index(earned), limit)]
 
 
+TRADE_LIMIT = "trade"
+TICKER_LIMIT = "ticker"
+SECTOR_LIMIT = "sector"
+TOTAL_LIMIT = "total"
+
+
+@dataclass(frozen=True)
+class LimitCheck:
+    """One risk limit with one contract of this trade added, by max loss."""
+
+    kind: str
+    name: str  # the ticker or sector for those limits
+    limit_pct: float
+    open_before: float
+    with_trade: float
+    limit: float | None  # None without an account value
+
+    @property
+    def over(self) -> bool:
+        return self.limit is not None and self.with_trade > self.limit
+
+
+def limit_checks(raw: RawSpread, u: Underlying, exposure: Exposure, settings: ScannerSettings) -> list[LimitCheck]:
+    """Every risk limit this trade touches, in the order they are reported.
+    The per-trade limit counts only this trade."""
+    risk = raw.max_loss
+    held = exposure.by_ticker.get(raw.ticker, 0.0)
+    checks = [
+        LimitCheck(TRADE_LIMIT, "This trade", settings.max_trade_pct, 0.0, risk, exposure.limit(settings.max_trade_pct)),
+        LimitCheck(TICKER_LIMIT, raw.ticker, settings.max_ticker_pct, held, held + risk, exposure.limit(settings.max_ticker_pct)),
+    ]
+    if u.sector:
+        in_sector = exposure.by_sector.get(u.sector, 0.0)
+        checks.append(LimitCheck(SECTOR_LIMIT, u.sector, settings.max_sector_pct, in_sector, in_sector + risk, exposure.limit(settings.max_sector_pct)))
+    checks.append(
+        LimitCheck(TOTAL_LIMIT, "All open spreads", settings.max_total_pct, exposure.total, exposure.total + risk, exposure.limit(settings.max_total_pct))
+    )
+    return checks
+
+
 def portfolio_adjustments(
     raw: RawSpread, u: Underlying, exposure: Exposure, settings: ScannerSettings, technicals: Technicals | None
 ) -> tuple[list[Penalty], list[str]]:
@@ -990,26 +1052,22 @@ def portfolio_adjustments(
     Every risk check uses one contract's max loss on top of what's already open."""
     penalties: list[Penalty] = []
     warnings: list[str] = []
-    risk = raw.max_loss
     held = exposure.by_ticker.get(raw.ticker, 0.0)
     if held > 0:
         penalties.append(Penalty("Already holding this ticker", PENALTY_SAME_TICKER, f"{_usd(held)} of max loss already open in {raw.ticker}."))
         warnings.append(f"You already have {_usd(held)} of max loss open in {raw.ticker}.")
 
-    def over(name: str, used: float, pct: float) -> None:
-        limit = exposure.limit(pct)
-        if limit is not None and used + risk > limit:
-            penalties.append(Penalty(f"Over the {name} limit", PENALTY_OVER_LIMIT, f"{_usd(used + risk)} with this trade; limit {_usd(limit)} ({pct:g}% of account)."))
-            warnings.append(f"One contract takes {name} risk to {_usd(used + risk)}, over your {_usd(limit)} limit.")
-
-    trade_limit = exposure.limit(settings.max_trade_pct)
-    if trade_limit is not None and risk > trade_limit:
-        penalties.append(Penalty("Over the per-trade limit", PENALTY_OVER_LIMIT, f"One contract risks {_usd(risk)}; limit {_usd(trade_limit)} ({settings.max_trade_pct:g}% of account)."))
-        warnings.append(f"One contract risks {_usd(risk)}, over your {_usd(trade_limit)} per-trade limit.")
-    over("ticker", held, settings.max_ticker_pct)
-    if u.sector:
-        over(u.sector, exposure.by_sector.get(u.sector, 0.0), settings.max_sector_pct)
-    over("total", exposure.total, settings.max_total_pct)
+    for check in limit_checks(raw, u, exposure, settings):
+        if not check.over:
+            continue
+        if check.kind == TRADE_LIMIT:
+            penalties.append(Penalty("Over the per-trade limit", PENALTY_OVER_LIMIT, f"One contract risks {_usd(check.with_trade)}; limit {_usd(check.limit)} ({check.limit_pct:g}% of account)."))
+            warnings.append(f"One contract risks {_usd(check.with_trade)}, over your {_usd(check.limit)} per-trade limit.")
+            continue
+        # The ticker and total limits are named by kind, a sector by its own name.
+        name = check.name if check.kind == SECTOR_LIMIT else check.kind
+        penalties.append(Penalty(f"Over the {name} limit", PENALTY_OVER_LIMIT, f"{_usd(check.with_trade)} with this trade; limit {_usd(check.limit)} ({check.limit_pct:g}% of account)."))
+        warnings.append(f"One contract takes {name} risk to {_usd(check.with_trade)}, over your {_usd(check.limit)} limit.")
 
     closest = exposure.closest_held(raw.ticker, technicals)
     if closest is not None and closest[1] >= HIGH_CORRELATION:
@@ -1065,7 +1123,7 @@ def score_spread(
         warnings.append(f"Earnings on {_day(u.earnings_date)}, before this expiration: a gap can jump past both strikes.")
     elif not u.is_etf and u.earnings_date is None:
         penalties.append(Penalty("Earnings date unknown", PENALTY_EARNINGS_UNKNOWN, "No upcoming earnings date on file."))
-        warnings.append("No earnings date on file, so one could fall before this expiration.")
+        warnings.append(NO_EARNINGS_DATE_WARNING)
     if not u.is_etf and u.eps_ttm is not None and u.eps_ttm <= 0:
         penalties.append(Penalty("Not profitable", PENALTY_UNPROFITABLE, f"Trailing 12-month earnings per share: {_usd(u.eps_ttm)}."))
     extra_penalties, extra_warnings = portfolio_adjustments(raw, u, exposure, settings, technicals)
@@ -1100,11 +1158,15 @@ def score_spread(
     if liquidity < GOOD_CAP_MIN_LIQUIDITY:
         cap(GOOD, "liquidity is thin.")
     if raw.short.open_interest is None or raw.long.open_interest is None:
-        warnings.append("Open interest isn't reported on a leg, so how easily it trades is uncertain.")
+        warnings.append(NO_OPEN_INTEREST_WARNING)
     rating = rate(score, settings.min_score, caps)
+    uncapped = rate(score, settings.min_score, [])
+    binding = None
+    if rating != uncapped:
+        binding = next(reason for capped_at, reason in zip(caps, cap_reasons) if capped_at == rating)
     return ScoredSpread(
         raw, u, score, rating, tuple(cap_reasons), components, tuple(penalties), liquidity, tuple(liquidity_notes),
-        technical_text, zone, earnings_in_window, tuple(warnings), (status, age),
+        technical_text, zone, earnings_in_window, tuple(warnings), (status, age), uncapped, binding,
     )
 
 
@@ -1125,6 +1187,8 @@ def hard_filter_failure(raw: RawSpread, u: Underlying, settings: ScannerSettings
         return f"Width over ${settings.max_width:g}"
     if raw.credit + 1e-9 < settings.min_credit:
         return f"Credit under ${settings.min_credit:.2f}"
+    if raw.credit_pct_of_width + 1e-9 < settings.min_credit_width_pct:
+        return f"Credit under {settings.min_credit_width_pct:g}% of the width"
     if raw.pop is None:
         return "No reliable chance-of-profit estimate"
     if raw.pop * 100 + 1e-9 < settings.min_pop_pct:
@@ -1161,6 +1225,17 @@ def _rating_rank(s: ScoredSpread) -> int:
     return RATING_ORDER.index(s.rating)
 
 
+def in_preferred_dte(raw: RawSpread, settings: ScannerSettings) -> bool:
+    return settings.dte_pref_min <= raw.dte <= settings.dte_pref_max
+
+
+def list_order_key(s: ScoredSpread, settings: ScannerSettings) -> tuple:
+    """The list's order: better rating first; within a rating, trades inside
+    the preferred DTE range first; then score (:func:`_ranking_key`). The
+    preferred range only orders, it never rejects, and it leaves the score alone."""
+    return (-_rating_rank(s), not in_preferred_dte(s.raw, settings), _ranking_key(s))
+
+
 def pick_width(group: Sequence[ScoredSpread]) -> ScoredSpread:
     """The protective leg for one short strike: the best score, or within
     :data:`WIDTH_SCORE_TIE` of it, whichever risks the least."""
@@ -1184,7 +1259,8 @@ def rank_opportunities(
     """Filter, score, keep the best protective leg for each short strike, then
     fill the list one by one while limiting how many share a ticker or sector,
     so several look-alike trades can't crowd it. A better rating always outranks
-    a higher score: a capped trade never sits above an uncapped one."""
+    a higher score, and within a rating the preferred DTE range comes first
+    (:func:`list_order_key`)."""
     counts: Counter = Counter()
     examples: dict[tuple[str, str], tuple[RawSpread, str]] = {}
     by_short: dict[tuple, list[ScoredSpread]] = {}
@@ -1217,7 +1293,7 @@ def rank_opportunities(
         by_short.setdefault((raw.ticker, raw.expiry, raw.strategy, raw.short.strike), []).append(scored)
 
     best_per_short = [pick_width(group) for group in by_short.values()]
-    ranked = sorted(best_per_short, key=lambda s: (-_rating_rank(s), _ranking_key(s)))
+    ranked = sorted(best_per_short, key=lambda s: list_order_key(s, settings))
     top: list[ScoredSpread] = []
     held_back: list[tuple[ScoredSpread, str]] = []
     per_ticker: Counter = Counter()
@@ -1365,6 +1441,40 @@ def explanation(s: ScoredSpread) -> str:
     return f"{first} Watch out: {joined}."
 
 
+QUOTE_WORDS = {
+    QUOTE_LIVE: "Live",
+    QUOTE_DELAYED: "Delayed",
+    QUOTE_CACHED: "Cached",
+    QUOTE_STALE: "Old",
+    QUOTE_UNAVAILABLE: "Unavailable",
+}
+# Prices a trade can be acted on. Cached quotes need a refresh first; old or
+# untimed ones are never actionable.
+ACTIONABLE_QUOTES = (QUOTE_LIVE, QUOTE_DELAYED)
+
+
+def rating_reason(s: ScoredSpread) -> str:
+    """Why the trade has its rating, in one line: the score band, or the cap
+    that held it below what the score earned."""
+    if s.binding_cap and s.uncapped_rating:
+        return f"Score {s.score:.0f} would rate {s.uncapped_rating}. {s.binding_cap}"
+    floors = dict(RATING_MIN_SCORE)
+    if s.rating in floors:
+        return f"Score {s.score:.0f}; {s.rating} starts at {floors[s.rating]:g}."
+    return f"Score {s.score:.0f}; under {floors[GOOD]:g} but above your minimum score."
+
+
+def attention_items(s: ScoredSpread, list_warnings: Sequence[str] = ()) -> list[dict[str, str]]:
+    """What to check before acting: this trade's warnings and the list's, each
+    marked a risk to the trade or a gap in the data, risks first (a stable
+    sort, so each kind keeps its order). The quote's own state and the rating's
+    reason are reported separately, so they aren't repeated here."""
+    quote_text = quote_label(*s.quote)
+    texts = dict.fromkeys([w for w in s.warnings if w != quote_text] + list(list_warnings))
+    items = [{"text": t, "severity": ATTENTION_DATA if t in DATA_GAP_WARNINGS else ATTENTION_RISK} for t in texts]
+    return sorted(items, key=lambda item: item["severity"] != ATTENTION_RISK)
+
+
 # ---------------------------------------------------------------- payloads
 
 
@@ -1386,8 +1496,10 @@ def _zones_payload(zones: Sequence[Zone], spot: float, *, below: bool) -> list[d
     return [{"text": zone_text(z), "low": round(z.low, 2), "high": round(z.high, 2), "score": round(z.score), "touches": z.touches} for z in relevant[:3]]
 
 
-def opportunity_summary(s: ScoredSpread, rank: int | None = None) -> dict[str, Any]:
+def opportunity_summary(s: ScoredSpread, rank: int | None = None, list_warnings: Sequence[str] = ()) -> dict[str, Any]:
     raw = s.raw
+    attention = attention_items(s, list_warnings)
+    actionable = s.quote[0] in ACTIONABLE_QUOTES
     return {
         "id": raw.id,
         "rank": rank,
@@ -1405,6 +1517,7 @@ def opportunity_summary(s: ScoredSpread, rank: int | None = None) -> dict[str, A
         "dte": raw.dte,
         "credit": round(raw.credit, 2),
         "credit_mid": round(raw.credit_mid, 3),
+        "credit_pct_of_width": round(raw.credit_pct_of_width, 1),
         "max_profit": round(raw.max_profit, 2),
         "max_loss": round(raw.max_loss, 2),
         "pop_pct": _round(raw.pop * 100 if raw.pop is not None else None, 1),
@@ -1413,9 +1526,15 @@ def opportunity_summary(s: ScoredSpread, rank: int | None = None) -> dict[str, A
         "short_delta": round(raw.short_delta * 100, 1),
         "score": round(s.score, 1),
         "rating": s.rating,
+        "rating_reason": rating_reason(s),
+        "rating_capped": s.binding_cap is not None,
         "explanation": explanation(s),
         "quote_status": s.quote[0],
+        "quote_word": QUOTE_WORDS[s.quote[0]],
         "quote_label": quote_label(*s.quote),
+        "quote_actionable": actionable,
+        "attention": attention,
+        "needs_attention": bool(attention) or not actionable,
     }
 
 
@@ -1429,16 +1548,17 @@ def opportunity_payload(
     account_value: float | None,
     risk_free_rate: float,
     list_warnings: Sequence[str] = (),
+    exposure: Exposure | None = None,
 ) -> dict[str, Any]:
     raw = s.raw
     u = s.underlying
     contracts = suggested_contracts(account_value, settings.max_trade_pct, raw.risk_per_contract)
     touch = touch_probability(raw, risk_free_rate)
-    in_preferred = settings.dte_pref_min <= raw.dte <= settings.dte_pref_max
+    in_preferred = in_preferred_dte(raw, settings)
     tech = technicals
     earned = sum(c.points for c in s.components)
     return {
-        **opportunity_summary(s, rank),
+        **opportunity_summary(s, rank, list_warnings),
         "breakeven": round(raw.breakeven, 2),
         "distance_pct": round(raw.distance_pct, 1),
         "expected_value": _round(raw.expected_value),
@@ -1482,6 +1602,18 @@ def opportunity_payload(
         "reasons": qualification_reasons(s),
         "risks": list(dict.fromkeys(risk_reasons(s) + list(list_warnings))),
         "management": management_targets(raw, management),
+        "risk_impact": None if exposure is None else [
+            {
+                "kind": c.kind,
+                "name": c.name,
+                "limit_pct": c.limit_pct,
+                "open_before": round(c.open_before, 2),
+                "with_trade": round(c.with_trade, 2),
+                "limit": _round(c.limit),
+                "over": c.over,
+            }
+            for c in limit_checks(raw, u, exposure, settings)
+        ],
         "quote_as_of": _iso_dt(raw.timing.as_of),
         "quote_fetched_at": _iso_dt(raw.timing.fetched_at),
     }
