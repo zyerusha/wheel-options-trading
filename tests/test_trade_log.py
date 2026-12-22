@@ -11,7 +11,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.test_engine import tx  # noqa: E402
 from wheel import ccexit  # noqa: E402
-from wheel.api import Dashboard, _no_contract_open_position_row, _profit_target, _trade_log_entry  # noqa: E402
+from wheel.api import Dashboard, _no_contract_open_position_row, _trade_log_entry  # noqa: E402
+from wheel.profittarget import with_cushion  # noqa: E402
+from wheel.metrics import WHOLE_BY_PAYMENT_DATE, DividendAllocation  # noqa: E402
 from wheel.engine import build_cycles  # noqa: E402
 from wheel.parser import ASSIGNED, BTC, BTO, BUY_STOCK, EXPIRED, OTHER, SELL_STOCK, STC, STO, parse_occ_symbol  # noqa: E402
 from wheel.positions import AccountSnapshot, OPTION, PositionRow  # noqa: E402
@@ -48,7 +50,17 @@ def _option_row(symbol: str, last_price: float) -> PositionRow:
     )
 
 
-def _trade_log(transactions, names=None, prices=None, snapshots=None, exit_chains=None, dashboard_out=None) -> dict:
+def _trade_log(
+    transactions,
+    names=None,
+    prices=None,
+    snapshots=None,
+    exit_chains=None,
+    dashboard_out=None,
+    option_chains=None,
+    dividend_history=None,
+    resistance=None,
+) -> dict:
     """Run ``Dashboard._build_trade_log`` against a hand-built transaction list,
     without touching disk or the network (the ``__init__`` pipeline).
 
@@ -58,13 +70,29 @@ def _trade_log(transactions, names=None, prices=None, snapshots=None, exit_chain
     downloaded. ``exit_chains``: ``{ticker: ccexit.ExitChain}`` standing in
     for the live option chains CC TO EXIT is chosen from; omitted, no chain
     is available. ``dashboard_out``: a list the Dashboard is appended to.
+    ``option_chains``: ``{(ticker, expiry): OptionChainSnapshot}`` standing in
+    for the live chains open legs are marked against; omitted, every chain is
+    unavailable (never the network). ``resistance``:
+    ``{ticker: profittarget.Resistance}``; omitted, no ticker has any, so the
+    real price history on this machine never reaches a test.
     """
     dashboard = Dashboard.__new__(Dashboard)
+    dashboard._price_warnings = []
+    # No dividend history unless a test supplies one: dividends then go whole
+    # by payment date, and the network is never touched.
+    dashboard._dividend_history_memo = dict(dividend_history or {})
+    dashboard._option_chains = lambda pairs: {
+        pair: ((option_chains or {})[pair], None)
+        if pair in (option_chains or {})
+        else (None, f"no chain for {pair[0]} {pair[1].isoformat()} in this test")
+        for pair in pairs
+    }
     dashboard._cc_exit_chains = lambda prices, untracked: {
         cycle.cycle_id: (exit_chains or {})[cycle.underlying]
         for cycle in dashboard.all_cycles
         if cycle.underlying in (exit_chains or {})
     }
+    dashboard._profit_target_resistance = lambda untracked: resistance or {}
     if dashboard_out is not None:
         dashboard_out.append(dashboard)
     dashboard.transactions = transactions
@@ -398,13 +426,13 @@ class TestTransactionRows(unittest.TestCase):
             prices={"MU": price},
         )
 
-    def test_profit_target_stable_under_a_price_rally(self):
-        expected = _profit_target(100.0)  # cost_basis dominates the floor here
+    def test_minimum_exit_stable_under_a_price_rally(self):
+        expected = with_cushion(100.0)  # cost_basis dominates the floor here
         for price in (92.0, 150.0, 500.0):
             (wheel,) = self._cc_phase_fixture(price)["wheels"]
-            self.assertAlmostEqual(wheel["profit_target"], expected, places=2)
+            self.assertAlmostEqual(wheel["minimum_exit"], expected, places=2)
 
-    def test_profit_target_formula_excludes_current_price(self):
+    def test_minimum_exit_formula_excludes_current_price(self):
         for price in (92.0, 150.0, 500.0):
             (wheel,) = self._cc_phase_fixture(price)["wheels"]
             floor = max(
@@ -416,7 +444,7 @@ class TestTransactionRows(unittest.TestCase):
                 )
                 if v is not None
             )
-            self.assertAlmostEqual(wheel["profit_target"], _profit_target(floor), places=2)
+            self.assertAlmostEqual(wheel["minimum_exit"], with_cushion(floor), places=2)
 
     def test_cc_to_exit_is_all_covered_when_the_open_call_covers_every_share(self):
         # 100 shares, one open call against them: nothing left to write against.
@@ -457,20 +485,26 @@ class TestTransactionRows(unittest.TestCase):
         chain = ccexit.ExitChain(date(2026, 10, 17), date(2026, 11, 20), calls)
         return _trade_log(transactions, prices={"JXN": price}, exit_chains={"JXN": chain})
 
-    def test_cc_to_exit_recommends_a_strike_at_or_above_the_minimum_exit(self):
+    def test_cc_to_exit_recommends_a_strike_at_or_above_the_breakeven(self):
+        # Lot cost $135 less the $3.39 put premium the shares earned = $131.61 breakeven,
+        # rounded up to a $132.00 floor. The stock ($130.58) is below that breakeven, so
+        # the pick is the lowest qualifying strike at or above the floor: $135.
         (wheel,) = self._assigned_then_chain()["wheels"]
         detail = wheel["cc_to_exit_detail"]
         self.assertEqual(wheel["cc_to_exit_status"], ccexit.STATUS_RECOMMENDED)
         self.assertEqual(detail["lot_cost"], 135.0)
-        self.assertEqual(detail["preferred_min_exit"], 138.0)
-        self.assertEqual(wheel["cc_to_exit"], 140.0)
+        self.assertEqual(detail["strike_floor"], 132.0)
+        self.assertEqual(detail["calls"][0]["breakeven"], 131.61)
+        self.assertEqual(wheel["cc_to_exit"], 135.0)
         self.assertIsNone(wheel["cc_to_exit_label"])
-        self.assertEqual(wheel["cc_to_exit_card"]["headline"]["value"], "$140.00")
+        self.assertEqual(wheel["cc_to_exit_card"]["headline"]["value"], "$135.00")
 
     def test_whole_position_break_even_is_independent_of_cc_to_exit(self):
         # Test 7: an earlier put that expired adds $500 of wheel-level premium.
         # It lowers the whole-position break-even, but it is not these shares'
-        # own cash, so CC TO EXIT (built from the lot alone) doesn't move.
+        # own cash, so the lot's floor and break-even don't move. The wheel's
+        # liquidation breakeven does decide whether resistance is used, so the
+        # pick may change when the wheel crosses it; the floor never does.
         earlier_put = (
             tx("2026-06-01", STO, "-JXN260618P120", -1, 5.00, 500.0, row_id=1),
             tx("2026-06-18", EXPIRED, "-JXN260618P120", 1, None, 0.0, row_id=2, as_of="2026-06-18"),
@@ -478,10 +512,8 @@ class TestTransactionRows(unittest.TestCase):
         (plain,) = self._assigned_then_chain()["wheels"]
         (with_put,) = self._assigned_then_chain(extra=earlier_put)["wheels"]
         self.assertAlmostEqual(plain["break_even_price"] - with_put["break_even_price"], 5.0, places=2)
-        self.assertEqual(plain["cc_to_exit"], with_put["cc_to_exit"])
-        # Two separate builds: everything matches but the calculation time.
-        strip = lambda detail: {k: v for k, v in detail.items() if k != "calculated_at"}  # noqa: E731
-        self.assertEqual(strip(plain["cc_to_exit_detail"]), strip(with_put["cc_to_exit_detail"]))
+        self.assertEqual(plain["cc_to_exit_detail"]["strike_floor"], with_put["cc_to_exit_detail"]["strike_floor"])
+        self.assertEqual(plain["cc_to_exit_detail"]["calls"][0]["breakeven"], with_put["cc_to_exit_detail"]["calls"][0]["breakeven"])
 
     def test_cc_to_exit_does_not_change_the_break_even(self):
         # The reverse: a different chain changes the pick, never the break-even.
@@ -557,7 +589,7 @@ class TestTransactionRows(unittest.TestCase):
         self.assertEqual(wheel["wheel_phase"], "cc")
         self.assertNotIn("preferred_csp_entry", wheel)
 
-    def test_running_profit_target_uses_the_summarys_three_way_floor(self):
+    def test_running_minimum_exit_uses_the_summarys_three_way_floor(self):
         # The summary's Profit Target = max(cost basis, lot break-even, wheel
         # break-even) x 1.02. Here the lot break-even is the highest: a call
         # bought back at a loss raised it to $104.50, while an expired put
@@ -579,16 +611,16 @@ class TestTransactionRows(unittest.TestCase):
         by_row = {r["date"]: r for r in wheel["transactions"]}
         # After the buyback: lot break-even 100 - (300 + 150 - 900)/100 = 104.50
         # -> 104.50 x 1.02 = 106.59, rounded up to 107.00.
-        self.assertAlmostEqual(by_row["2025-02-03"]["running_profit_target"], 107.0, places=2)
+        self.assertAlmostEqual(by_row["2025-02-03"]["running_minimum_exit"], 107.0, places=2)
         # After the last call: 100 - (300 + 150 - 900 + 50)/100 = 104.00 -> 106.50,
         # the summary's own Profit Target.
         self.assertAlmostEqual(wheel["break_even_per_share"], 104.0, places=2)
         self.assertAlmostEqual(wheel["profit_target"], 106.5, places=2)
-        self.assertAlmostEqual(by_row["2025-02-10"]["running_profit_target"], wheel["profit_target"], places=2)
+        self.assertAlmostEqual(by_row["2025-02-10"]["running_minimum_exit"], wheel["profit_target"], places=2)
 
-    def test_historical_running_profit_target_unchanged(self):
+    def test_historical_running_minimum_exit_unchanged(self):
         # Same fixture/expectations as test_running_break_even_progression_
-        # and_final_row -- confirms the renamed running_profit_target field
+        # and_final_row -- confirms the renamed running_minimum_exit field
         # still builds off running_break_even the same way, and the pin still
         # lands exactly on the summary's profit_target.
         rows = _trade_log(
@@ -602,12 +634,12 @@ class TestTransactionRows(unittest.TestCase):
         (wheel,) = rows["wheels"]
         txns = wheel["transactions"]
         by_type = {r["type"]: r for r in txns}
-        self.assertIsNone(by_type["Sell Put"]["running_profit_target"])
+        self.assertIsNone(by_type["Sell Put"]["running_minimum_exit"])
         self.assertAlmostEqual(
-            by_type["Shares Assigned"]["running_profit_target"], _profit_target(100.0), places=2
+            by_type["Shares Assigned"]["running_minimum_exit"], with_cushion(100.0), places=2
         )
-        last_with_target = [r for r in txns if r["running_profit_target"] is not None][-1]
-        self.assertAlmostEqual(last_with_target["running_profit_target"], wheel["profit_target"], places=2)
+        last_with_target = [r for r in txns if r["running_minimum_exit"] is not None][-1]
+        self.assertAlmostEqual(last_with_target["running_minimum_exit"], wheel["profit_target"], places=2)
 
     def test_phase_transitions_csp_to_cc_and_back_to_csp(self):
         """Same underlying's story told at three snapshots: CSP-only, then CC
@@ -656,7 +688,7 @@ class TestTransactionRows(unittest.TestCase):
         )
         (wheel,) = rows["wheels"]
         bridge = wheel["pl_bridge"]
-        self.assertEqual(bridge[0]["label"], "Premium sold")
+        self.assertEqual(bridge[0]["label"], "Wheel premium sold")
         self.assertEqual(bridge[-1]["kind"], "total")
         # every step's running is the prior running plus its own delta
         run = 0.0
@@ -896,7 +928,7 @@ class TestEngineAttributedRows(unittest.TestCase):
             [],  # every option row comes from the engine; nothing here reads the raw list
             date(2025, 1, 17),
             name=None,
-            dividend_row_ids=set(),
+            dividend_allocations=(),
             dividends=0.0,
         )
         self.assertIsNotNone(entry["attribution_note"])
@@ -922,7 +954,7 @@ class TestEngineAttributedRows(unittest.TestCase):
             [div],
             date(2025, 1, 17),
             name=None,
-            dividend_row_ids={9},
+            dividend_allocations=[DividendAllocation(row=div, amount=12.34, method=WHOLE_BY_PAYMENT_DATE)],
             dividends=12.34,
         )
         div_rows = [r for r in entry["transactions"] if r["type"] == "Dividend"]
@@ -946,7 +978,7 @@ class TestEngineAttributedRows(unittest.TestCase):
             ]
         )
         entry = _trade_log_entry(
-            cycles[0], [], date(2025, 5, 10), name=None, dividend_row_ids=set(), dividends=0.0
+            cycles[0], [], date(2025, 5, 10), name=None, dividend_allocations=(), dividends=0.0
         )
         closes = [r for r in entry["transactions"] if r["type"] == "Buy Put"]
         self.assertEqual(len(closes), 2)

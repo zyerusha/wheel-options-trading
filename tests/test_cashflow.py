@@ -321,6 +321,9 @@ class TestRangeSummary(unittest.TestCase):
             "gross_debits": max(-net, 0.0),
             "fees": 0.0,
             "net_cash_flow": net,
+            "option_cash_flow": net,
+            "dividends": 0.0,
+            "account_charges": 0.0,
             "avg_collateral": None,
             "monthly_yield_pct": None,
         }
@@ -423,6 +426,9 @@ class TestCombineCashFlow(unittest.TestCase):
                         "gross_debits": 0.0,
                         "fees": 0.0,
                         "net_cash_flow": 300.0,
+                        "option_cash_flow": 300.0,
+                        "dividends": 0.0,
+                        "account_charges": 0.0,
                         "avg_collateral": 10000.0,
                         "monthly_yield_pct": 3.0,
                     }
@@ -439,6 +445,9 @@ class TestCombineCashFlow(unittest.TestCase):
                         "gross_debits": 0.0,
                         "fees": 0.0,
                         "net_cash_flow": 100.0,
+                        "option_cash_flow": 100.0,
+                        "dividends": 0.0,
+                        "account_charges": 0.0,
                         "avg_collateral": 40000.0,
                         "monthly_yield_pct": 0.25,
                     }
@@ -459,7 +468,77 @@ class TestCombineCashFlow(unittest.TestCase):
         # 400 / 50000 * 100 = 0.8% -- not (3.0 + 0.25) / 2, which averaging
         # each account's own yield would wrongly produce.
         self.assertAlmostEqual(row["monthly_yield_pct"], 0.8, places=2)
+        self.assertAlmostEqual(row["option_cash_flow"], 400.0, places=2)
         self.assertIn("trailing", combined)
+
+    def test_sums_the_source_split_and_keeps_it_reconciled(self):
+        def month(option_cash, dividends, charges):
+            net = option_cash + dividends - charges
+            return {
+                "year": 2025, "month": 6, "period": "2025-06",
+                "gross_credits": max(net, 0.0), "gross_debits": max(-net, 0.0), "fees": 0.0,
+                "net_cash_flow": net, "option_cash_flow": option_cash,
+                "dividends": dividends, "account_charges": charges,
+                "avg_collateral": 0.0, "monthly_yield_pct": None,
+            }
+
+        payloads = {
+            "a": self._payload([month(200.0, 50.0, 5.0)], "2025-06-30"),
+            "b": self._payload([month(-30.0, 10.0, 0.0)], "2025-06-30"),
+        }
+        row = _combine_cash_flow(payloads, [])["months"][0]
+        self.assertAlmostEqual(row["option_cash_flow"], 170.0, places=2)
+        self.assertAlmostEqual(row["dividends"], 60.0, places=2)
+        self.assertAlmostEqual(row["account_charges"], 5.0, places=2)
+        self.assertAlmostEqual(
+            row["net_cash_flow"], row["option_cash_flow"] + row["dividends"] - row["account_charges"], places=2
+        )
+
+
+class TestCashSourceSplit(unittest.TestCase):
+    """Net cash flow = option cash + dividends - account charges, every row.
+
+    Option cash is the only part that has a realized-option-P/L counterpart,
+    so the Cash Flow card compares it, not total cash, with realized option P/L.
+    """
+
+    def _transactions(self):
+        return [
+            tx("2025-06-02", STO, "-MU250926P150", -1, 3.35, 334.33, commission=0.65, fees=0.02),
+            tx("2025-06-09", BTC, "-MU250926P150", 1, 0.95, -95.67, commission=0.65, fees=0.02),
+            tx("2025-06-10", BTO, "-MU250926P140", 1, 0.50, -50.65, commission=0.65),
+            dividend("2025-06-12", 158.82),
+            dividend("2025-06-13", -4.17, "FEE CHARGED PETROLEO BRASILEIRO SA"),
+            dividend("2025-06-14", -1.50, "FOREIGN TAX PAID"),
+        ]
+
+    def test_monthly_row_splits_by_source(self):
+        row = monthly_cashflow_series(self._transactions(), [], date(2025, 6, 30))[0]
+        self.assertAlmostEqual(row["option_cash_flow"], 334.33 - 95.67 - 50.65, places=2)
+        self.assertAlmostEqual(row["dividends"], 158.82, places=2)
+        self.assertAlmostEqual(row["account_charges"], 5.67, places=2)
+        self.assertAlmostEqual(
+            row["net_cash_flow"], row["option_cash_flow"] + row["dividends"] - row["account_charges"], places=2
+        )
+
+    def test_weekly_rows_split_by_source(self):
+        rows = weekly_cashflow_series(self._transactions(), date(2025, 6, 30))
+        self.assertAlmostEqual(sum(r["option_cash_flow"] for r in rows), 188.01, places=2)
+        for row in rows:
+            self.assertAlmostEqual(
+                row["net_cash_flow"], row["option_cash_flow"] + row["dividends"] - row["account_charges"], places=2
+            )
+
+    def test_dividend_only_month_has_no_option_cash(self):
+        row = monthly_cashflow_series([dividend("2025-12-31", 158.82)], [], date(2025, 12, 31))[0]
+        self.assertAlmostEqual(row["option_cash_flow"], 0.0)
+        self.assertAlmostEqual(row["dividends"], 158.82, places=2)
+
+    def test_range_summary_totals_option_cash(self):
+        rows = monthly_cashflow_series(self._transactions(), [], date(2025, 6, 30))
+        summary = range_summary(rows, [], date(2025, 6, 30))
+        self.assertAlmostEqual(summary["option_cash_flow"], 188.01, places=2)
+        self.assertAlmostEqual(summary["cash_flow"], 188.01 + 158.82 - 5.67, places=2)
 
 
 if __name__ == "__main__":

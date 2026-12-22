@@ -22,7 +22,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.test_hosted_mode import HostedModeTestCase  # noqa: E402 - the real-server harness
-from wheel.api import _profit_target_explanation  # noqa: E402
+from wheel import profittarget  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC = os.path.join(ROOT, "wheel", "static")
@@ -50,12 +50,12 @@ WHEEL_OPTION_PL = "\n".join(
 TOTAL_POSITION_ROI = "\n".join(
     [
         "Annualized Total Position ROI =",
-        "  (Option P/L + Stock realized P/L + Stock unrealized P/L + Dividends)",
+        "  (Option P/L realized + Open options + Stock realized P/L + Stock unrealized P/L + Dividends)",
         "  ÷ Total initial collateral × (365 ÷ Days)",
-        "  Excludes open long-option (hedge) P/L.",
-        "= ($83,490.39 + $23,652.75 + -$16,749.39 + $3,013.01) ÷ $1,116,871 × (365 ÷ 292)",
-        "= 8.36% × 1.25",
-        "= 10.4%",
+        "  Counts open options at today's price, hedges included.",
+        "= ($83,490.39 + $1,200.00 + $23,652.75 + -$16,749.39 + $3,013.01) ÷ $1,116,871 × (365 ÷ 292)",
+        "= 8.47% × 1.25",
+        "= 10.6%",
     ]
 )
 NET_PL_WITH_BLANK = "\n".join(
@@ -166,6 +166,13 @@ WORD_RE = re.compile(r"[A-Za-z][A-Za-z'/-]{2,}")
 
 
 @unittest.skipIf(sync_playwright is None, "Playwright is not installed")
+def _profit_target_text(cost_basis, breakeven, wheel_breakeven):
+    return profittarget.calculate_profit_target(
+        holding_shares=True, cost_basis=cost_basis, breakeven=breakeven, wheel_breakeven=wheel_breakeven,
+        resistance=profittarget.Resistance(), current_price=50.0, profit_now=1.0,
+    ).explanation
+
+
 class TipLayoutTestCase(unittest.TestCase):
     """One headless browser for the module, a fresh page per test class."""
 
@@ -234,7 +241,7 @@ class TestCalculationStructure(TipLayoutTestCase):
         self.assertNotIn("+ -", rendered)
         # In a substitution line the double sign is rewritten as the same arithmetic.
         steps = [s["text"] for s in self.calc(TOTAL_POSITION_ROI)["steps"]]
-        self.assertEqual(steps[0], "($83,490.39 + $23,652.75 - $16,749.39 + $3,013.01) ÷ $1,116,871 × (365 ÷ 292)")
+        self.assertEqual(steps[0], "($83,490.39 + $1,200.00 + $23,652.75 - $16,749.39 + $3,013.01) ÷ $1,116,871 × (365 ÷ 292)")
         self.assertNotIn("+ -", self.render(TOTAL_POSITION_ROI)["text"])
 
     def test_subtracted_terms_are_marked_less_with_their_value_unchanged(self):
@@ -250,25 +257,25 @@ class TestCalculationStructure(TipLayoutTestCase):
         self.assertEqual(
             calc["formula"],
             [
-                "(Option P/L + Stock realized P/L + Stock unrealized P/L + Dividends)",
+                "(Option P/L realized + Open options + Stock realized P/L + Stock unrealized P/L + Dividends)",
                 "÷ Total initial collateral × (365 ÷ Days)",
             ],
         )
-        self.assertEqual([s["text"] for s in calc["steps"]][1:], ["8.36% × 1.25"])
-        self.assertEqual(calc["result"], "10.4%")
-        self.assertEqual(calc["notes"][0]["text"], "Excludes open long-option (hedge) P/L.")
+        self.assertEqual([s["text"] for s in calc["steps"]][1:], ["8.47% × 1.25"])
+        self.assertEqual(calc["result"], "10.6%")
+        self.assertEqual(calc["notes"][0]["text"], "Counts open options at today's price, hedges included.")
         self.assertIsNone(calc["terms"])
 
     def test_the_result_belongs_to_the_named_metric_not_an_inner_input(self):
-        # Built by the backend from real inputs; "Floor" is an input of Profit
+        # Built by the backend from real inputs; "Highest" is an input of Profit
         # Target, so the final figure must be Profit Target's.
-        text = _profit_target_explanation(44.90, 46.00, 44.90, 43.23, 43.23)
+        text = _profit_target_text(44.90, 43.23, 43.23)
         calc = self.calc(text)
         self.assertEqual(calc["name"], "Profit Target")
-        self.assertEqual(calc["steps"][0]["name"], "Floor")
+        self.assertEqual(calc["steps"][0]["name"], "Highest")
         self.assertEqual(calc["steps"][0]["text"], "max($44.90, $43.23, $43.23) = $44.90")
         self.assertEqual(calc["result"], "$46.00")
-        self.assertEqual(self.parse(text)["sections"][1], [{"type": "note", "text": "Fixed; doesn't move with the share price."}])
+        self.assertIn("Minimum exit", str(self.parse(text)["sections"][1]))
 
     def test_a_blank_line_before_the_substitution_stays_one_calculation(self):
         sections = self.parse(NET_PL_WITH_BLANK)["sections"]
@@ -352,7 +359,7 @@ class TestTextStructure(TipLayoutTestCase):
 
 class TestPresentationOnly(TipLayoutTestCase):
     def test_every_figure_and_word_in_the_source_reaches_the_reader(self):
-        for text in REPRESENTATIVE + [_profit_target_explanation(738.0, 753.0, 738.0, None, 710.63)]:
+        for text in REPRESENTATIVE + [_profit_target_text(738.0, None, 710.63)]:
             with self.subTest(text=text.splitlines()[0]):
                 rendered = self.render(text)["text"]
                 for number in NUMBER_RE.findall(text):
@@ -373,7 +380,7 @@ class TestPresentationOnly(TipLayoutTestCase):
             }""",
             TOTAL_POSITION_ROI,
         )
-        self.assertEqual(visible, [["Excludes open long-option (hedge) P/L.", True]])
+        self.assertEqual(visible, [["Counts open options at today's price, hedges included.", True]])
 
     def test_spec_tables_show_each_figure_with_its_bar(self):
         spec = {
@@ -494,9 +501,12 @@ class TestEveryTooltipUsesTheSharedLayout(unittest.TestCase):
     def test_readouts_and_pinned_text_tips_render_through_tiplayout(self):
         self.assertIn("TipLayout.render(formula)", self.body("renderTooltip"))
         self.assertIn("TipLayout.renderSpec(spec)", self.body("renderTipSpec"))
-        pin = self.body("pinTooltip")
-        self.assertIn("renderTipSpec(tip.spec)", pin)
-        self.assertIn("renderTooltip('', [], tip.text)", pin)
+        # Hover and T both draw a tip through the one `renderTip`.
+        render_tip = self.body("renderTip")
+        self.assertIn("renderTipSpec(tip.spec)", render_tip)
+        self.assertIn("renderTooltip('', [], tip.text)", render_tip)
+        self.assertIn("renderTip(tip)", self.body("pinTooltip"))
+        self.assertIn("renderTip(tip)", self.body("showHoverTip"))
         self.assertNotIn("tt-text", self.js)
 
     def test_no_tooltip_text_relies_on_preserved_whitespace(self):
@@ -512,6 +522,99 @@ class TestEveryTooltipUsesTheSharedLayout(unittest.TestCase):
     def test_tiplayout_loads_before_app_js(self):
         html = _read("index.html")
         self.assertLess(html.index('<script src="/tiplayout.js"></script>'), html.index('<script src="/app.js"></script>'))
+
+
+@unittest.skipIf(sync_playwright is None, "Playwright is not installed")
+class TestHoverAndLock(HostedModeTestCase):
+    """The real dashboard in Chromium: hover opens a tip, T locks it, T or Esc
+    closes it, and nothing else opens while it is locked."""
+
+    def setUp(self):
+        super().setUp()
+        try:
+            playwright = sync_playwright().start()
+            self.addCleanup(playwright.stop)
+            browser = playwright.chromium.launch()
+        except Exception as error:  # pragma: no cover - missing browser build
+            raise unittest.SkipTest(f"Chromium is not available: {error}")
+        self.addCleanup(browser.close)
+        self.page = browser.new_page(viewport={"width": 1280, "height": 900})
+        self.page.goto(self.base_url + "/")
+        self.page.wait_for_function("typeof pinTooltip === 'function'")
+        # Two tipped elements far apart, one with a child, and one with none.
+        self.page.evaluate(
+            """() => {
+                const add = (id, top, tip) => {
+                  const node = document.createElement('div');
+                  node.id = id;
+                  node.style.cssText = `position:fixed;left:20px;top:${top}px;width:120px;height:40px;z-index:70`;
+                  if (tip) node.title = tip;
+                  document.body.appendChild(node);
+                  return node;
+                };
+                add('tip-a', 100, 'Alpha tip').appendChild(document.createElement('span')).id = 'tip-a-child';
+                add('tip-b', 300, 'Bravo tip');
+                add('no-tip', 500, '');
+            }"""
+        )
+        self.page.wait_for_function("document.getElementById('tip-a').dataset.tip === 'Alpha tip'")
+
+    def hover(self, element_id: str):
+        box = self.page.locator(f"#{element_id}").bounding_box()
+        self.page.mouse.move(box["x"] + 10, box["y"] + 10)
+
+    def state(self) -> dict:
+        return self.page.evaluate(
+            """() => {
+                const tip = document.getElementById('tooltip');
+                return { open: tip.classList.contains('on'), locked: tip.classList.contains('pinned'), text: tip.textContent };
+            }"""
+        )
+
+    def test_hover_opens_and_leaving_closes(self):
+        self.hover("tip-a")
+        state = self.state()
+        self.assertTrue(state["open"])
+        self.assertFalse(state["locked"])
+        self.assertIn("Alpha tip", state["text"])
+        self.hover("tip-b")
+        self.assertIn("Bravo tip", self.state()["text"])
+        self.hover("no-tip")
+        self.assertFalse(self.state()["open"])
+
+    def test_t_locks_and_other_tips_do_not_open(self):
+        self.hover("tip-a")
+        self.page.keyboard.press("t")
+        self.assertTrue(self.state()["locked"])
+        self.hover("tip-b")
+        self.hover("no-tip")
+        state = self.state()
+        self.assertTrue(state["open"] and state["locked"])
+        self.assertIn("Alpha tip", state["text"])
+        self.page.keyboard.press("t")
+        self.assertFalse(self.state()["open"])
+        # The closed tip doesn't spring back while still over its element...
+        self.hover("tip-a")
+        self.hover("tip-a-child")
+        self.assertFalse(self.state()["open"])
+        # ...but another element's tip opens as usual.
+        self.hover("tip-b")
+        self.assertIn("Bravo tip", self.state()["text"])
+
+    def test_escape_closes_locked_and_hover_tips(self):
+        self.hover("tip-a")
+        self.page.keyboard.press("t")
+        self.page.keyboard.press("Escape")
+        self.assertFalse(self.state()["open"])
+        self.hover("tip-b")
+        self.assertTrue(self.state()["open"])
+        self.page.keyboard.press("Escape")
+        self.assertFalse(self.state()["open"])
+
+    def test_t_with_nothing_under_the_pointer_does_nothing(self):
+        self.hover("no-tip")
+        self.page.keyboard.press("t")
+        self.assertFalse(self.state()["open"])
 
 
 class TestTipLayoutIsServed(HostedModeTestCase):

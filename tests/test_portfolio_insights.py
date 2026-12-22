@@ -23,9 +23,10 @@ class TestStrengths(unittest.TestCase):
             [],
             wheel_return={
                 "available": True,
-                "xirr_pct": 48.0,
+                "return_pct": 48.0,
+                "return_annualized": True,
                 "value_added": 126843.0,
-                "benchmark": {"name": "SPY", "xirr_pct": 16.0},
+                "benchmark": {"name": "SPY", "return_pct": 16.0},
             },
         )
         self.assertTrue(any("48%" in s and "16%" in s for s in r["strengths"]))

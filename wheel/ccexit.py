@@ -1,7 +1,7 @@
-"""CC TO EXIT: the strike for the next covered call written against the
-shares no open call covers yet. The one implementation every table, card
-and tooltip reads (via the Trade Log wheel's ``cc_to_exit`` fields in
-``wheel/api.py``); nothing else computes it.
+"""CC TO EXIT: the covered calls to write against the shares no open call
+covers yet. The one implementation every table, card and tooltip reads (via
+the Trade Log wheel's ``cc_to_exit`` fields in ``wheel/api.py``); nothing else
+computes it.
 
 Pure: no network, no clock. The caller supplies the option chain for one
 expiration (``pick_expiration``) and today's date.
@@ -11,26 +11,36 @@ Selection, in order:
 1. Shares covered = 100 x open short covered-call contracts. Uncovered =
    shares held - covered. None uncovered -> ALL SHARES COVERED.
 2. Which shares are uncovered follows the engine's FIFO lot order: open
-   calls cover the oldest shares first, so the uncovered ones are the
-   newest. If a call is assigned the broker sells FIFO too, which is what
-   makes this the right pairing.
-3. The next call(s) cover ``contracts x 100`` of those shares. Their
-   weighted-average cost is the lot cost; the preferred minimum exit is
-   lot cost x 1.02, rounded up to the next $0.50.
-4. Every call strike on the chain is priced at the mid of bid/ask, less the
+   calls cover the oldest shares first, so the uncovered ones are the newest.
+3. Each full 100 uncovered shares is one call. Call 1 takes the oldest
+   uncovered 100 shares, call 2 the next 100, and so on (FIFO, so one call
+   can span several lots). Shares left over under 100 get no call.
+4. Each call's floor is its breakeven: the cost of its own shares minus the
+   option cash those same shares already earned, rounded up to the next $0.50.
+   No extra cushion is added.
+5. Every call strike on the chain is priced at the mid of bid/ask, less the
    per-contract fee (``FeeModel``), with a Black-Scholes delta from its
    implied volatility (``wheel.optionsmath``; Yahoo carries no Greeks).
-5. Rejected: strikes below the minimum exit, and strikes whose total P&L if
-   assigned (stock gain/loss + net premium - the fee on selling the shares
-   + option cash those same shares already earned) is not positive.
-6. Of the rest, the one with delta closest to 0.30 wins (lower strike on a
-   tie). None left -> NO QUALIFYING CC with the reason. Never a fallback to
-   the stock price.
-7. Historical resistance (``resistance_context``) is then related to the
-   strike already chosen: context for the reader, never an input to the
-   choice. It can't reject, move or re-rank a strike.
+6. Rejected for that call: strikes below its breakeven, and strikes whose P&L
+   if assigned (stock gain/loss on its 100 shares + net premium - the fee on
+   selling them + option cash those same shares already earned) is not positive.
+7. Each call's strike is chosen among its qualifying strikes:
+   - Underwater (the price is below the WHOLE wheel's Wheel Breakeven): the
+     lowest qualifying strike. Resistance is not used. The call's own floor
+     (step 4) applies either way.
+   - Otherwise, resistance rule (when a meaningful zone sits above the price):
+     the qualifying strike closest to the middle of the nearest such zone, if
+     one falls inside the zone. The stock must then reach the zone before the
+     shares are called, and the middle keeps the zone's upper part as upside.
+   - Otherwise, the delta rule: the one with delta closest to 0.30 wins
+     (lower strike on a tie). The reason is stated on the card.
+   None left -> that call is NO QUALIFYING CC, with the reason. Never a
+   fallback to the stock price.
+8. Historical resistance (``resistance_context``) is then related to the
+   strike already chosen, for the reader. It doesn't select the strike.
+9. The whole-position Wheel Breakeven is shown for reference only. It never
+   sets a floor, a pick or an assignment check.
 """
-
 from __future__ import annotations
 
 import math
@@ -43,11 +53,19 @@ from wheel import tooltipcard as tc
 from wheel.optionsmath import CALL, bid_ask_mid, black_scholes_greeks
 
 OPTION_MULTIPLIER = 100
+# One covered call covers 100 shares (one contract).
+CALL_SHARES = OPTION_MULTIPLIER
 
 CC_EXIT_TARGET_DELTA = 0.30
+# A resistance zone counts until a daily close clears its top by this much
+# (a close just over the top is not yet a break). Profit Target uses the same
+# cushion, so both features agree on when a zone is cleared.
+ZONE_CLEARED_CUSHION_PCT = 2.0
 CC_EXIT_PREFERRED_DELTA_RANGE = (0.25, 0.35)
-# Minimum exit: at least this much above what the covered shares cost.
-CC_EXIT_MIN_GAIN_PCT = 2.0
+# Which rule chose the strike (CcExit.pick_rule).
+PICK_BY_DELTA = "delta"
+PICK_BY_RESISTANCE = "resistance"
+PICK_BY_BREAKEVEN = "breakeven"
 # Expiration: the listed date closest to the target inside the window, or,
 # when nothing is listed inside it, the date closest to the target overall.
 CC_EXIT_TARGET_DTE = 35
@@ -100,6 +118,34 @@ RESISTANCE_EXPLAINER = (
     "where the stock has previously struggled to move higher, but it does not guarantee that the stock "
     "will stop there."
 )
+
+
+def cushioned_price(price: float, cushion_pct: float) -> float:
+    """``price`` plus the cushion, rounded up to the next $0.50."""
+    return round(round_up_to_half_dollar(price * (1 + cushion_pct / 100)), 2)
+
+
+def zones_ahead(
+    zones: Sequence[pricezones.PriceZone], price: float
+) -> list[tuple[float, float, pricezones.PriceZone]]:
+    """Meaningful resistance zones still ahead of ``price``, nearest first, as
+    (distance %, -score, zone). Distance runs from the price to the zone's
+    bottom edge, as % of the price; 0 when the price is inside the zone. A
+    zone whose cushioned top is at or below the price has been cleared and is
+    left out. No reach limit here: callers decide how far is too far."""
+    ahead = []
+    for zone in zones:
+        if zone.score < MIN_RESISTANCE_SCORE or cushioned_price(zone.high, ZONE_CLEARED_CUSHION_PCT) <= price:
+            continue
+        distance = max(0.0, 100.0 * (zone.low - price) / price)
+        ahead.append((round(distance, 6), -zone.score, zone))
+    return sorted(ahead, key=lambda item: (item[0], item[1]))
+
+
+def price_below_breakeven(price: float | None, breakeven: float | None) -> bool:
+    """True when ``price`` is under ``breakeven``. Unknown on either side is not
+    underwater: no breakeven means nothing can be said about it."""
+    return price is not None and breakeven is not None and price < breakeven
 
 
 def round_up_to_half_dollar(value: float) -> float:
@@ -204,6 +250,42 @@ class CandidateCall:
         return self.rejected_reason is None
 
 
+
+@dataclass(frozen=True)
+class CallPlan:
+    """One covered call: the 100 uncovered shares it takes in FIFO order (they
+    may span several lots). Its floor, assignment check and strike use only
+    those shares and the option cash they earned."""
+
+    number: int  # 1 = the oldest uncovered 100 shares
+    status: str  # STATUS_RECOMMENDED or STATUS_NO_QUALIFYING
+    reason: str
+    lot_cost: float | None = None  # weighted-average cost of these 100 shares
+    prior_credit: float = 0.0  # option cash these same shares already earned, in dollars
+    breakeven_per_share: float | None = None  # lot cost less that earned cash, per share
+    floor: float | None = None  # breakeven rounded up to $0.50: the lowest strike allowed
+    # The stock is below the WHEEL's closing-today breakeven: resistance is then not
+    # used and the lowest qualifying strike wins. The floor itself stays this lot's.
+    underwater: bool = False
+    market_data_missing: bool = False
+    candidates: tuple[CandidateCall, ...] = ()
+    pick: CandidateCall | None = None
+    pick_rule: str | None = None
+    resistance_zone: pricezones.PriceZone | None = None
+    # Why the resistance rule could not be used, when delta chose instead.
+    resistance_fallback: str | None = None
+    # Historical resistance around the pick (context only); None without a pick.
+    resistance: ResistanceContext | None = None
+
+    @property
+    def qualifies(self) -> bool:
+        return self.status == STATUS_RECOMMENDED
+
+    @property
+    def strike(self) -> float | None:
+        return self.pick.strike if self.pick else None
+
+
 @dataclass(frozen=True)
 class CcExit:
     status: str
@@ -211,15 +293,12 @@ class CcExit:
     shares_held: float
     covered_shares: float
     uncovered_shares: float
-    contracts: int = 0
-    lot_cost: float | None = None
-    prior_credit: float = 0.0
-    raw_min_exit: float | None = None
-    preferred_min_exit: float | None = None
     expiry: date | None = None
     days_to_expiry: int | None = None
-    pick: CandidateCall | None = None
-    candidates: tuple[CandidateCall, ...] = field(default_factory=tuple)
+    # One call per full 100 uncovered shares, oldest uncovered shares first.
+    calls: tuple[CallPlan, ...] = field(default_factory=tuple)
+    # Uncovered shares left over after the full calls (under 100): no call for them.
+    unallocated_shares: float = 0.0
     quotes_as_of: datetime | None = None
     fetched_at: datetime | None = None
     calculated_at: datetime | None = None
@@ -231,12 +310,23 @@ class CcExit:
     # shares' cost, a listed expiration, the chain), as opposed to every
     # input loading and no call passing.
     market_data_missing: bool = False
-    # Historical resistance around the pick (context only); None without a pick.
-    resistance: ResistanceContext | None = None
+    # Whole-position Wheel Breakeven, for reference only: it never sets a floor,
+    # a pick or an assignment check.
+    position_breakeven: float | None = None
+
+    @property
+    def primary(self) -> CallPlan | None:
+        """The call the table cell and the card's headline show: the first call
+        that qualifies, otherwise the first call."""
+        return next((call for call in self.calls if call.qualifies), self.calls[0] if self.calls else None)
+
+    @property
+    def recommended_calls(self) -> tuple[CallPlan, ...]:
+        return tuple(call for call in self.calls if call.qualifies)
 
     @property
     def strike(self) -> float | None:
-        return self.pick.strike if self.pick else None
+        return self.primary.strike if self.primary else None
 
     @property
     def expiry_in_window(self) -> bool | None:
@@ -276,18 +366,17 @@ def _take_fifo(blocks: Sequence[ShareBlock], shares: float) -> tuple[list[ShareB
 def _evaluate(
     quote: CallQuote,
     *,
-    contracts: int,
-    shares: float,
     lot_cost: float,
     prior_credit: float,
-    preferred_min_exit: float,
+    floor: float,
     spot: float,
     days_to_expiry: int,
     risk_free_rate: float,
     fees: FeeModel,
 ) -> CandidateCall:
-    stock_pnl = (quote.strike - lot_cost) * shares
-    sale_fee = quote.strike * shares * fees.sale_fee_rate
+    """One strike for one call: one contract over its 100 shares."""
+    stock_pnl = (quote.strike - lot_cost) * CALL_SHARES
+    sale_fee = quote.strike * CALL_SHARES * fees.sale_fee_rate
     mid = bid_ask_mid(quote.bid, quote.ask)
     greeks = black_scholes_greeks(
         spot=spot,
@@ -298,12 +387,12 @@ def _evaluate(
         risk_free_rate=risk_free_rate,
     )
     delta = greeks.delta if greeks else None
-    net_premium = (mid * OPTION_MULTIPLIER - fees.option_fee_per_contract) * contracts if mid is not None else None
+    net_premium = mid * OPTION_MULTIPLIER - fees.option_fee_per_contract if mid is not None else None
     projected = stock_pnl + net_premium - sale_fee + prior_credit if net_premium is not None else None
 
     reason = None
-    if quote.strike < preferred_min_exit - _EPS:
-        reason = f"below the ${preferred_min_exit:.2f} minimum exit"
+    if quote.strike < floor - _EPS:
+        reason = f"below the ${floor:.2f} breakeven"
     elif mid is None:
         reason = "no bid/ask quote"
     elif projected <= 0:
@@ -313,15 +402,15 @@ def _evaluate(
     return CandidateCall(quote.strike, delta, mid, net_premium, stock_pnl, sale_fee, projected, reason)
 
 
-def _no_candidate_reason(candidates: Sequence[CandidateCall], preferred_min_exit: float) -> str:
+def _no_candidate_reason(candidates: Sequence[CandidateCall], floor: float) -> str:
     """Names the check that actually rejected the strikes, so the reason
-    matches the filter: all below the minimum exit, or the commonest
-    rejections among the strikes at or above it."""
+    matches the filter: all below the breakeven, or the commonest rejections
+    among the strikes at or above it."""
     if not candidates:
         return "The option chain lists no call strikes."
-    eligible = [c for c in candidates if c.strike >= preferred_min_exit - _EPS]
+    eligible = [c for c in candidates if c.strike >= floor - _EPS]
     if not eligible:
-        return f"Every listed call strike is below the ${preferred_min_exit:.2f} minimum exit."
+        return f"Every listed call strike is below the ${floor:.2f} breakeven."
     counts: dict[str, int] = {}
     for candidate in eligible:
         # Group the per-strike dollar figure out of "would lose $x if assigned".
@@ -329,7 +418,7 @@ def _no_candidate_reason(candidates: Sequence[CandidateCall], preferred_min_exit
         key = "would lose money if assigned" if why.startswith("would lose") else why
         counts[key] = counts.get(key, 0) + 1
     detail = "; ".join(f"{n} {why}" for why, n in sorted(counts.items(), key=lambda item: (-item[1], item[0])))
-    return f"No call at or above the ${preferred_min_exit:.2f} minimum exit passes every check ({detail})."
+    return f"No call at or above the ${floor:.2f} breakeven passes every check ({detail})."
 
 
 def _strike_vs_zone(strike: float, zone: pricezones.PriceZone) -> tuple[str, float]:
@@ -438,16 +527,14 @@ GUIDANCE_LABELS = {
 StrikeGuidance = pricezones.StrikeGuidance
 
 
-def strike_guidance(
-    context: ResistanceContext | None, strike: float, qualifying_strikes: Sequence[float]
-) -> StrikeGuidance | None:
-    """Advice for one *qualifying* strike against the resistance zone CC TO
+def strike_guidance(context: ResistanceContext | None, strike: float) -> StrikeGuidance | None:
+    """Where one *qualifying* strike sits against the resistance zone CC TO
     EXIT already reported (``context.zone``); ``None`` without a context.
     Same classification as the context: above / inside / below the zone,
     "just" above when within one zone width of its top (the ATR-based width
-    the zones are built with), "well" above past that. A higher strike is
-    only suggested when one actually qualifies (``qualifying_strikes``).
-    Advice only: it never rejects, moves or re-ranks a strike."""
+    the zones are built with), "well" above past that. The sentence describes
+    what the strike means for the shares; it never suggests another strike,
+    and never rejects, moves or re-ranks one."""
     if context is None:
         return None
     zone = context.zone
@@ -457,26 +544,124 @@ def strike_guidance(
         return StrikeGuidance(strike, position, label, title, text)
 
     if zone is None:
-        return make(GUIDE_NONE, "Decide using delta, profitability and the minimum exit.")
+        return make(GUIDE_NONE, "Decide using delta, profitability and the breakeven.")
     relationship, distance = _strike_vs_zone(strike, zone)
     if relationship == BELOW_ZONE:
-        if any(other > strike + _EPS for other in qualifying_strikes):
-            return make(
-                GUIDE_BELOW,
-                "Caps your upside before the stock reaches resistance; consider a higher qualifying strike, "
-                "which usually pays less premium.",
-            )
-        return make(GUIDE_BELOW, "Caps your upside before resistance, but no higher strike qualifies.")
+        return make(GUIDE_BELOW, "Caps your upside before the stock reaches resistance.")
     if relationship == INSIDE_ZONE:
-        if any(other > zone.high + _EPS for other in qualifying_strikes):
-            return make(
-                GUIDE_INSIDE,
-                "Sits within resistance; consider a qualifying strike above the zone, which usually pays less premium.",
-            )
-        return make(GUIDE_INSIDE, "Sits within resistance, and no qualifying strike is above the zone.")
+        return make(GUIDE_INSIDE, "Your shares would be called away while the stock is inside resistance.")
     if context.zone_width_pct is not None and distance <= context.zone_width_pct + _EPS:
         return make(GUIDE_JUST_ABOVE, "Gives the stock room to move through resistance before your shares are called away.")
-    return make(GUIDE_WELL_ABOVE, "More upside room, but check whether the usually lower premium is worth it.")
+    return make(GUIDE_WELL_ABOVE, "The stock would have to clear resistance before your shares are called away.")
+
+
+def _allocate_calls(uncovered_blocks: Sequence[ShareBlock]) -> tuple[list[list[ShareBlock]], list[ShareBlock]]:
+    """One call per full 100 uncovered shares, FIFO: call 1 takes the oldest
+    uncovered shares, which may span lots. Returns (each call's blocks, the
+    shares left over under 100)."""
+    calls: list[list[ShareBlock]] = []
+    remaining = list(uncovered_blocks)
+    while sum(block.shares for block in remaining) >= CALL_SHARES - _EPS:
+        taken, remaining = _take_fifo(remaining, CALL_SHARES)
+        calls.append(taken)
+    return calls, remaining
+
+
+def _plan_call(
+    number: int,
+    blocks: Sequence[ShareBlock],
+    *,
+    current_price: float | None,
+    expiry: date | None,
+    days_to_expiry: int | None,
+    calls: Sequence[CallQuote] | None,
+    chain_unavailable_reason: str | None,
+    risk_free_rate: float,
+    fees: FeeModel,
+    resistance: pricezones.ZoneAnalysis | None,
+    wheel_underwater: bool,
+) -> CallPlan:
+    """One call's floor, checks and strike, from its own 100 FIFO shares."""
+    if any(block.cost_per_share is None for block in blocks):
+        return CallPlan(
+            number,
+            STATUS_NO_QUALIFYING,
+            "What you paid for these shares isn't on file, so no strike can be checked for a loss.",
+            market_data_missing=True,
+        )
+    shares = sum(block.shares for block in blocks)
+    lot_cost = sum(block.shares * block.cost_per_share for block in blocks) / shares
+    prior_credit = sum(block.shares * block.prior_credit_per_share for block in blocks)
+    # What these shares have earned back per share is part of their breakeven,
+    # the same netting the Breakeven column uses for this lot.
+    breakeven = lot_cost - prior_credit / shares
+    floor = round_up_to_half_dollar(breakeven)
+    underwater = wheel_underwater
+    known = {
+        "number": number,
+        "lot_cost": lot_cost,
+        "prior_credit": prior_credit,
+        "breakeven_per_share": breakeven,
+        "floor": floor,
+        "underwater": underwater,
+    }
+
+    if current_price is None:
+        return CallPlan(
+            status=STATUS_NO_QUALIFYING,
+            reason="No current stock price, so delta can't be worked out.",
+            market_data_missing=True,
+            **known,
+        )
+    if expiry is None:
+        return CallPlan(
+            status=STATUS_NO_QUALIFYING,
+            reason=chain_unavailable_reason or "No listed option expiration to check.",
+            market_data_missing=True,
+            **known,
+        )
+    if calls is None:
+        return CallPlan(
+            status=STATUS_NO_QUALIFYING,
+            reason=chain_unavailable_reason or "Option prices couldn't be loaded.",
+            market_data_missing=True,
+            **known,
+        )
+
+    candidates = tuple(
+        _evaluate(
+            quote,
+            lot_cost=lot_cost,
+            prior_credit=prior_credit,
+            floor=floor,
+            spot=current_price,
+            days_to_expiry=days_to_expiry,
+            risk_free_rate=risk_free_rate,
+            fees=fees,
+        )
+        for quote in sorted(calls, key=lambda q: q.strike)
+    )
+    qualifying = [c for c in candidates if c.qualifies]
+    if not qualifying:
+        return CallPlan(
+            status=STATUS_NO_QUALIFYING,
+            reason=_no_candidate_reason(candidates, floor),
+            candidates=candidates,
+            **known,
+        )
+    pick, pick_rule, zone, fallback = _choose_pick(qualifying, resistance, current_price, underwater)
+    return CallPlan(
+        status=STATUS_RECOMMENDED,
+        reason=_pick_summary(pick_rule),
+        candidates=candidates,
+        pick=pick,
+        pick_rule=pick_rule,
+        resistance_zone=zone,
+        resistance_fallback=fallback,
+        # Worked out only after the pick is final: context, never a selection input.
+        resistance=resistance_context(resistance, pick.strike, current_price),
+        **known,
+    )
 
 
 def calculate_cc_to_exit(
@@ -494,8 +679,12 @@ def calculate_cc_to_exit(
     calculated_at: datetime | None = None,
     fees: FeeModel = FeeModel(),
     resistance: pricezones.ZoneAnalysis | None = None,
+    position_breakeven: float | None = None,
 ) -> CcExit:
-    """``share_blocks``: every share held, oldest first. ``calls``: the call
+    """``position_breakeven``: the whole wheel's Wheel Breakeven. It decides only
+    whether resistance is used (the stock below it means underwater); each call's
+    floor stays its own lot's breakeven.
+    ``share_blocks``: every share held, oldest first. ``calls``: the call
     side of the chain for ``expiry``; ``None`` when it couldn't be loaded
     (``chain_unavailable_reason`` says why). ``quotes_as_of`` / ``fetched_at``
     / ``calculated_at`` are carried onto the result unchanged, so every
@@ -516,13 +705,12 @@ def calculate_cc_to_exit(
         "shares_held": shares_held,
         "covered_shares": covered_shares,
         "uncovered_shares": max(uncovered_shares, 0.0),
+        "position_breakeven": position_breakeven,
         **stamps,
     }
     if uncovered_shares <= _EPS:
         return CcExit(STATUS_ALL_COVERED, "Every share already has an open call against it.", **base)
-
-    contracts = int((uncovered_shares + 1e-6) // OPTION_MULTIPLIER)
-    if contracts < 1:
+    if int((uncovered_shares + 1e-6) // OPTION_MULTIPLIER) < 1:
         return CcExit(
             STATUS_NO_QUALIFYING,
             f"Only {uncovered_shares:g} uncovered shares; one call needs 100.",
@@ -530,88 +718,80 @@ def calculate_cc_to_exit(
         )
 
     _, uncovered_blocks = _take_fifo(share_blocks, covered_shares)
-    next_blocks, _ = _take_fifo(uncovered_blocks, contracts * OPTION_MULTIPLIER)
-    next_shares = sum(block.shares for block in next_blocks)
-    if any(block.cost_per_share is None for block in next_blocks):
-        return CcExit(
-            STATUS_NO_QUALIFYING,
-            "What you paid for the uncovered shares isn't on file, so no strike can be checked for a loss.",
-            contracts=contracts,
-            market_data_missing=True,
-            **base,
-        )
-    lot_cost = sum(block.shares * block.cost_per_share for block in next_blocks) / next_shares
-    prior_credit = sum(block.shares * block.prior_credit_per_share for block in next_blocks)
-    raw_min_exit = lot_cost * (1 + CC_EXIT_MIN_GAIN_PCT / 100)
-    preferred_min_exit = round_up_to_half_dollar(raw_min_exit)
-    sized = {
-        **base,
-        "contracts": contracts,
-        "lot_cost": lot_cost,
-        "prior_credit": prior_credit,
-        "raw_min_exit": raw_min_exit,
-        "preferred_min_exit": preferred_min_exit,
-    }
-
-    if current_price is None:
-        return CcExit(
-            STATUS_NO_QUALIFYING,
-            "No current stock price, so delta can't be worked out.",
-            market_data_missing=True,
-            **sized,
-        )
-    if expiry is None:
-        return CcExit(
-            STATUS_NO_QUALIFYING,
-            chain_unavailable_reason or "No listed option expiration to check.",
-            market_data_missing=True,
-            **sized,
-        )
-    days_to_expiry = (expiry - today).days
-    sized = {**sized, "expiry": expiry, "days_to_expiry": days_to_expiry}
-    if calls is None:
-        return CcExit(
-            STATUS_NO_QUALIFYING,
-            chain_unavailable_reason or "Option prices couldn't be loaded.",
-            market_data_missing=True,
-            **sized,
-        )
-
-    candidates = tuple(
-        _evaluate(
-            quote,
-            contracts=contracts,
-            shares=next_shares,
-            lot_cost=lot_cost,
-            prior_credit=prior_credit,
-            preferred_min_exit=preferred_min_exit,
-            spot=current_price,
+    call_blocks, leftover_blocks = _allocate_calls(uncovered_blocks)
+    days_to_expiry = (expiry - today).days if expiry is not None else None
+    plans = tuple(
+        _plan_call(
+            number,
+            blocks,
+            current_price=current_price,
+            expiry=expiry,
             days_to_expiry=days_to_expiry,
+            calls=calls,
+            chain_unavailable_reason=chain_unavailable_reason,
             risk_free_rate=risk_free_rate,
             fees=fees,
+            resistance=resistance,
+            wheel_underwater=price_below_breakeven(current_price, position_breakeven),
         )
-        for quote in sorted(calls, key=lambda q: q.strike)
+        for number, blocks in enumerate(call_blocks, start=1)
     )
-    qualifying = [c for c in candidates if c.qualifies]
-    if not qualifying:
-        return CcExit(
-            STATUS_NO_QUALIFYING,
-            _no_candidate_reason(candidates, preferred_min_exit),
-            candidates=candidates,
-            **sized,
-        )
+    result = {
+        **base,
+        "expiry": expiry,
+        "days_to_expiry": days_to_expiry,
+        "calls": plans,
+        "unallocated_shares": sum(block.shares for block in leftover_blocks),
+        "market_data_missing": any(plan.market_data_missing for plan in plans),
+    }
+    recommended = [plan for plan in plans if plan.qualifies]
+    if recommended:
+        return CcExit(STATUS_RECOMMENDED, recommended[0].reason, **result)
+    reason = plans[0].reason if len(plans) == 1 else f"None of the {len(plans)} calls qualifies."
+    return CcExit(STATUS_NO_QUALIFYING, reason, **result)
+
+
+def _choose_pick(
+    qualifying: Sequence[CandidateCall],
+    resistance: pricezones.ZoneAnalysis | None,
+    current_price: float,
+    underwater: bool = False,
+) -> tuple[CandidateCall, str, pricezones.PriceZone | None, str | None]:
+    """(pick, rule, zone, fallback reason). Underwater, the pick is the lowest
+    qualifying strike, the one nearest breakeven from above; resistance isn't
+    used then. Otherwise the resistance rule uses the nearest meaningful zone
+    above the price; if no qualifying strike sits inside it, the delta rule
+    decides and the reason says why."""
+    if underwater:
+        return min(qualifying, key=lambda c: c.strike), PICK_BY_BREAKEVEN, None, None
+    delta_pick = _delta_pick(qualifying)
+    ahead = zones_ahead(resistance.zones, current_price) if resistance is not None else []
+    if not ahead:
+        # Nothing to fall back from: no zone above the price is simply the delta rule.
+        return delta_pick, PICK_BY_DELTA, None, None
+    zone = ahead[0][2]
+    inside = [c for c in qualifying if zone.low - _EPS <= c.strike <= zone.high + _EPS]
+    if not inside:
+        fallback = f"No qualifying strike sits inside the {tc.price_range(zone.low, zone.high)} resistance zone"
+        return delta_pick, PICK_BY_DELTA, zone, fallback
+    midpoint = (zone.low + zone.high) / 2
+    # Distance compared at 4 decimals (float noise); a tie goes to the lower strike.
+    pick = min(inside, key=lambda c: (round(abs(c.strike - midpoint), 4), c.strike))
+    return pick, PICK_BY_RESISTANCE, zone, None
+
+
+def _delta_pick(qualifying: Sequence[CandidateCall]) -> CandidateCall:
     # Distance compared at 4 decimals so float noise can't break a genuine
     # tie; a tie goes to the lower strike (more premium, same delta gap).
-    pick = min(qualifying, key=lambda c: (round(abs(c.delta - CC_EXIT_TARGET_DELTA), 4), c.strike))
-    return CcExit(
-        STATUS_RECOMMENDED,
-        "Qualifying strike closest to the target delta.",
-        pick=pick,
-        candidates=candidates,
-        # Worked out only after the pick is final: context, never a selection input.
-        resistance=resistance_context(resistance, pick.strike, current_price),
-        **sized,
-    )
+    return min(qualifying, key=lambda c: (round(abs(c.delta - CC_EXIT_TARGET_DELTA), 4), c.strike))
+
+
+def _pick_summary(pick_rule: str) -> str:
+    if pick_rule == PICK_BY_BREAKEVEN:
+        return "Lowest qualifying strike at or above breakeven."
+    if pick_rule == PICK_BY_RESISTANCE:
+        return "Qualifying strike closest to the middle of the resistance zone."
+    return "Qualifying strike closest to the target delta."
 
 
 def _shares(value: float) -> str:
@@ -622,23 +802,12 @@ def _money(value: float) -> str:
     return tc.money(value)
 
 
-def _nearby_candidates(result: CcExit) -> list[CandidateCall]:
-    """The strikes worth showing: the last one rejected for the minimum
-    exit, then up to three from the minimum upward, always including the pick."""
-    below = [c for c in result.candidates if c.strike < (result.preferred_min_exit or 0) - _EPS]
-    above = [c for c in result.candidates if c not in below]
-    shown = below[-1:] + above[:3]
-    if result.pick and result.pick not in shown:
-        shown.append(result.pick)
-    return shown
-
-
 # ---- tooltip card ----------------------------------------------------------
 
 STRATEGY = "CC TO EXIT"
 FIFO_NOTE = (
-    "Open calls cover your oldest shares first (FIFO, also Fidelity's default for stocks), so the "
-    "next call covers the newest uncovered shares, priced at what those shares cost."
+    "Open calls cover your oldest shares first (FIFO, also Fidelity's default for stocks). Each call of "
+    "100 shares takes the oldest shares no open call covers yet."
 )
 
 
@@ -650,72 +819,97 @@ def card_status(result: CcExit) -> str:
     return tc.STATUS_UNVERIFIED if result.market_data_missing else tc.STATUS_DOES_NOT_QUALIFY
 
 
-def _net_per_contract(result: CcExit, candidate: CandidateCall) -> float | None:
-    """One contract's premium after its fee: the per-contract slice of
-    ``net_premium`` (which covers every contract of the call)."""
-    if candidate.net_premium is None or result.contracts < 1:
-        return None
-    return candidate.net_premium / result.contracts
+def _contracts_text() -> str:
+    return f"1 contract, {_shares(CALL_SHARES)} shares"
 
 
-def _contracts_text(result: CcExit) -> str:
-    covered = _shares(result.contracts * OPTION_MULTIPLIER)
-    return f"{result.contracts} contract{'s' if result.contracts != 1 else ''}, {covered} shares"
-
-
-def _why(result: CcExit) -> list[str]:
-    pick = result.pick
-    low, high = CC_EXIT_PREFERRED_DELTA_RANGE
-    in_band = low <= pick.delta <= high
-    delta_line = (
-        f"Delta {pick.delta:.2f} is the qualifying strike closest to the {CC_EXIT_TARGET_DELTA:.2f} target"
-        + (
-            f", inside the preferred {low:.2f} to {high:.2f} range."
-            if in_band
-            else f"; no qualifying strike lands inside the preferred {low:.2f} to {high:.2f} range."
+def _why(call: CallPlan) -> list[str]:
+    pick = call.pick
+    lines = [f"{_money(pick.strike)} is at or above the {_money(call.floor)} breakeven."]
+    if call.pick_rule == PICK_BY_BREAKEVEN:
+        lines.append(f"{_money(pick.strike)} is the lowest qualifying strike at or above your breakeven.")
+    elif call.pick_rule == PICK_BY_RESISTANCE:
+        zone = call.resistance_zone
+        lines.append(
+            f"{_money(pick.strike)} is the qualifying strike closest to the middle of the "
+            f"{tc.price_range(zone.low, zone.high)} resistance zone."
         )
-    )
-    return [
-        f"{_money(pick.strike)} is at or above the {_money(result.preferred_min_exit)} minimum exit.",
-        delta_line,
-        f"P&L if assigned is {_money(pick.projected_assignment_pnl)}, above zero as required.",
-    ]
+    elif call.resistance_fallback:
+        # One sentence, not two: the card allows three reasons.
+        lines.append(
+            f"{call.resistance_fallback}, so the strike is the one closest to the "
+            f"{CC_EXIT_TARGET_DELTA:.2f} delta target{_band_note(pick)}."
+        )
+    else:
+        lines.append(_delta_line(pick))
+    lines.append(f"P&L if assigned is {_money(pick.projected_assignment_pnl)}, above zero as required.")
+    return lines
 
 
-def candidate_guidance(result: CcExit, candidate: CandidateCall) -> StrikeGuidance | None:
-    """Resistance advice for one listed strike: qualifying strikes only (a
-    rejected one keeps its rejection reason), against every qualifying
-    strike on the chain, not just the ones the table shows."""
+def _delta_line(pick: CandidateCall) -> str:
+    return f"Delta {pick.delta:.2f} is the qualifying strike closest to the {CC_EXIT_TARGET_DELTA:.2f} target{_band_note(pick)}."
+
+
+def _band_note(pick: CandidateCall) -> str:
+    """Whether the pick's delta is inside the preferred range, in words."""
+    low, high = CC_EXIT_PREFERRED_DELTA_RANGE
+    if low <= pick.delta <= high:
+        return f", inside the preferred {low:.2f} to {high:.2f} range"
+    return f"; no qualifying strike lands inside the preferred {low:.2f} to {high:.2f} range"
+
+
+def candidate_guidance(call: CallPlan, candidate: CandidateCall) -> StrikeGuidance | None:
+    """Resistance position for one listed strike: qualifying strikes only (a
+    rejected one keeps its rejection reason)."""
     if not candidate.qualifies:
         return None
-    qualifying = [c.strike for c in result.candidates if c.qualifies]
-    return strike_guidance(result.resistance, candidate.strike, qualifying)
+    return strike_guidance(call.resistance, candidate.strike)
 
 
-def _strike_table(result: CcExit) -> dict | None:
+def _not_picked_reason(call: CallPlan) -> str:
+    if call.pick_rule == PICK_BY_BREAKEVEN:
+        return "Above the lowest strike at or above breakeven"
+    if call.pick_rule == PICK_BY_RESISTANCE:
+        return "Further from the middle of the resistance zone"
+    return f"Delta further from the {CC_EXIT_TARGET_DELTA:.2f} target"
+
+
+def _nearby_candidates(call: CallPlan) -> list[CandidateCall]:
+    """The strikes worth showing: the last one rejected for the breakeven,
+    then up to three from the breakeven upward, always including the pick."""
+    floor = call.floor or 0
+    below = [c for c in call.candidates if c.strike < floor - _EPS]
+    above = [c for c in call.candidates if c not in below]
+    shown = below[-1:] + above[:3]
+    if call.pick and call.pick not in shown:
+        shown.append(call.pick)
+    return shown
+
+
+def _strike_table(call: CallPlan) -> dict | None:
     # The Resistance column appears whenever resistance was looked at (a
     # strike was recommended); its advice takes the row's one-sentence line.
-    with_guidance = result.resistance is not None
+    with_guidance = call.resistance is not None
     rows = []
-    for candidate in _nearby_candidates(result):
-        picked = candidate is result.pick
-        guidance = candidate_guidance(result, candidate) if with_guidance else None
+    for candidate in _nearby_candidates(call):
+        picked = candidate is call.pick
+        guidance = candidate_guidance(call, candidate) if with_guidance else None
         reason_label = None
         if guidance is not None:
             reason_label, reason = guidance.title, guidance.text
         elif picked:
             reason = None
         elif candidate.qualifies:
-            reason = f"Delta further from the {CC_EXIT_TARGET_DELTA:.2f} target"
+            reason = _not_picked_reason(call)
         else:
             reason = candidate.rejected_reason[:1].upper() + candidate.rejected_reason[1:]
-        meets_min = candidate.strike >= (result.preferred_min_exit or 0) - _EPS
+        meets_floor = candidate.strike >= (call.floor or 0) - _EPS
         cells = [
             _money(candidate.strike),
             tc.delta(candidate.delta),
             _money(candidate.mid_premium) if candidate.mid_premium is not None else "Unavailable",
             _money(candidate.projected_assignment_pnl) if candidate.projected_assignment_pnl is not None else "Unavailable",
-            "PASS" if meets_min else "FAIL",
+            "PASS" if meets_floor else "FAIL",
         ]
         if with_guidance:
             cells.append(guidance.label if guidance else "-")
@@ -724,7 +918,7 @@ def _strike_table(result: CcExit) -> dict | None:
                 cells, picked=picked, qualifies=candidate.qualifies, reason=reason, reason_label=reason_label
             )
         )
-    columns = ["Strike", "Delta", "Midpoint", "P&L if assigned", "Min exit"]
+    columns = ["Strike", "Delta", "Premium", "P&L if assigned", "Breakeven"]
     numeric = [True, True, True, True, False]
     if with_guidance:
         columns.append("Resistance")
@@ -732,33 +926,50 @@ def _strike_table(result: CcExit) -> dict | None:
     return tc.table(columns, numeric, rows)
 
 
-def _allocation_section(result: CcExit) -> dict | None:
+def _every_call_section(result: CcExit) -> dict:
+    """One row per call, so a multi-call position shows each call's own result."""
+    rows = []
+    for call in result.calls:
+        if call.qualifies:
+            cells = [f"Call {call.number}", _money(call.floor), _money(call.pick.strike), _money(call.pick.projected_assignment_pnl)]
+        else:
+            cells = [f"Call {call.number}", _money(call.floor) if call.floor is not None else "Unavailable", "-", "-"]
+        rows.append(tc.table_row(cells, picked=call is result.primary, qualifies=call.qualifies, reason=None if call.qualifies else call.reason))
+    return tc.section(
+        "Every call",
+        table=tc.table(["Call", "Breakeven", "Strike", "P&L if assigned"], [False, True, True, True], rows),
+        open_=True,
+    )
+
+
+def _allocation_section(result: CcExit, call: CallPlan | None) -> dict | None:
     rows = [
         ("Shares held", _shares(result.shares_held)),
         ("Covered by open calls", _shares(result.covered_shares)),
         ("Uncovered", _shares(result.uncovered_shares)),
     ]
-    if result.contracts >= 1:
-        rows.append(("This call covers", f"the newest {_contracts_text(result)}"))
-    if result.lot_cost is not None:
-        rows.append(("Cost of those shares", f"{_money(result.lot_cost)} a share"))
+    if call is not None:
+        rows.append(("This call covers", f"{_shares(CALL_SHARES)} shares, call {call.number} of {len(result.calls)}"))
+        if call.lot_cost is not None:
+            rows.append(("Cost of those shares", f"{_money(call.lot_cost)} a share"))
+    if result.unallocated_shares > _EPS:
+        rows.append(("Left without a call", f"{_shares(result.unallocated_shares)} shares, under 100"))
     return tc.section("Share allocation", rows=rows, notes=[FIFO_NOTE])
 
 
-def _pnl_section(result: CcExit) -> dict | None:
-    pick = result.pick
+def _pnl_section(result: CcExit, call: CallPlan | None) -> dict | None:
+    pick = call.pick if call is not None else None
     if pick is None:
         return None
-    covered = _shares(result.contracts * OPTION_MULTIPLIER)
     fees = result.fees
     rows = [
         (
             "Stock P&L at the strike",
-            f"({_money(pick.strike)} - {_money(result.lot_cost)}) × {covered} = {_money(pick.stock_pnl)}",
+            f"({_money(pick.strike)} - {_money(call.lot_cost)}) × {_shares(CALL_SHARES)} = {_money(pick.stock_pnl)}",
         ),
-        ("New call premium", f"{_money(pick.net_premium)} after fees, all contracts"),
+        ("New call premium", f"{_money(pick.net_premium)} after fees, one contract"),
         ("Sale fee if assigned", f"- {_money(pick.sale_fee)}"),
-        ("Earlier premium on these shares", _money(result.prior_credit)),
+        ("Earlier premium on these shares", _money(call.prior_credit)),
         ("P&L if assigned", _money(pick.projected_assignment_pnl)),
     ]
     notes = [
@@ -771,16 +982,25 @@ def _pnl_section(result: CcExit) -> dict | None:
     return tc.section("P&L if assigned, step by step", rows=rows, notes=notes)
 
 
-def _calculation_section(result: CcExit) -> dict | None:
+def _calculation_section(result: CcExit, call: CallPlan | None) -> dict | None:
     rows: list[tuple[str, str]] = []
-    if result.raw_min_exit is not None:
+    if call is not None and call.breakeven_per_share is not None:
         rows.append(
             (
-                "Minimum exit",
-                f"{_money(result.lot_cost)} × {1 + CC_EXIT_MIN_GAIN_PCT / 100:.2f} = {_money(result.raw_min_exit)}, "
-                f"rounded up to {_money(result.preferred_min_exit)}",
+                "Assignment breakeven (covered shares)",
+                f"{_money(call.lot_cost)} cost - {_money(call.lot_cost - call.breakeven_per_share)} "
+                f"earlier premium a share = {_money(call.breakeven_per_share)}",
             )
         )
+    if result.position_breakeven is not None:
+        rows.append(
+            (
+                "Position breakeven (all shares)",
+                f"{_money(result.position_breakeven)}. If the stock is below it, resistance is not used for the strike.",
+            )
+        )
+    if call is not None and call.floor is not None:
+        rows.append(("Strike floor", f"Breakeven, rounded up to {_money(call.floor)}"))
     if result.expiry is not None and result.days_to_expiry is not None:
         low_dte, high_dte = CC_EXIT_DTE_WINDOW
         rule = (
@@ -791,15 +1011,13 @@ def _calculation_section(result: CcExit) -> dict | None:
         rows.append(
             ("DTE", f"{result.days_to_expiry} calendar days, {tc.day(result.today)} to {tc.day(result.expiry)} ({rule})")
         )
-    if result.pick is not None:
-        low, high = CC_EXIT_PREFERRED_DELTA_RANGE
-        rows.append(("Delta rule", f"closest to {CC_EXIT_TARGET_DELTA:.2f}; preferred {low:.2f} to {high:.2f}"))
-        per_contract = _net_per_contract(result, result.pick)
+    if call is not None and call.pick is not None:
+        rows.append(("Strike rule", _strike_rule_text(call)))
         rows.append(
             (
                 "Net premium / contract",
-                f"{_money(result.pick.mid_premium)} × 100 - ${result.fees.option_fee_per_contract:.2f} = "
-                f"{_money(per_contract)}",
+                f"{_money(call.pick.mid_premium)} × 100 - ${result.fees.option_fee_per_contract:.2f} = "
+                f"{_money(call.pick.net_premium)}",
             )
         )
     rows += [
@@ -810,10 +1028,25 @@ def _calculation_section(result: CcExit) -> dict | None:
     return tc.section("Calculation details", rows=rows)
 
 
+def _strike_rule_text(call: CallPlan) -> str:
+    if call.pick_rule == PICK_BY_BREAKEVEN:
+        return "lowest qualifying strike at or above breakeven"
+    if call.pick_rule == PICK_BY_RESISTANCE:
+        zone = call.resistance_zone
+        return f"closest to the middle of the {tc.price_range(zone.low, zone.high)} resistance zone"
+    low, high = CC_EXIT_PREFERRED_DELTA_RANGE
+    return f"delta closest to {CC_EXIT_TARGET_DELTA:.2f}; preferred {low:.2f} to {high:.2f}"
+
+
 def _zone_text(zone: pricezones.PriceZone | None) -> str:
     if zone is None:
         return "None"
     return f"{tc.price_range(zone.low, zone.high)} ({zone.score:.0f}/100)"
+
+
+def _floor_item(call: CallPlan) -> dict:
+    """The headline floor: this call's breakeven, rounded up to the next $0.50."""
+    return tc.item("Breakeven strike", _money(call.floor), "Breakeven of these shares, rounded up")
 
 
 def _resistance_block(context: ResistanceContext | None) -> dict | None:
@@ -875,7 +1108,8 @@ def _resistance_block(context: ResistanceContext | None) -> dict | None:
 def tooltip_card(result: CcExit, ticker: str | None = None) -> dict | None:
     """The CC TO EXIT tooltip every table and card shows, built from this
     one result (layout: ``wheel/tooltipcard.py``). ``None`` with no shares:
-    there is nothing to explain."""
+    there is nothing to explain. With several calls, the headline and detail
+    are the primary call's; every call is listed in "Every call"."""
     if result.status == STATUS_NO_SHARES:
         return None
     status = card_status(result)
@@ -888,50 +1122,67 @@ def tooltip_card(result: CcExit, ticker: str | None = None) -> dict | None:
         "quoted_text": tc.quoted(result.quotes_as_of, result.fetched_at),
         "footer": "Premium uses the bid/ask midpoint, an estimate, not a guaranteed fill.",
     }
+    primary = result.primary
+    multi = len(result.calls) > 1
+    every = [_every_call_section(result)] if multi else []
     strikes = tc.section(
         "Strikes checked",
-        table=_strike_table(result) if result.candidates else None,
+        table=_strike_table(primary) if primary and primary.candidates else None,
         open_=status != tc.STATUS_QUALIFIES,
     )
-    sections = [strikes, _allocation_section(result), _pnl_section(result), _calculation_section(result)]
+    sections = [
+        *every,
+        strikes,
+        _allocation_section(result, primary),
+        _pnl_section(result, primary),
+        _calculation_section(result, primary),
+    ]
     if result.status != STATUS_RECOMMENDED:
         return tc.card(**common, summary=result.reason, sections=sections)
 
-    pick = result.pick
+    pick = primary.pick
     low, high = CC_EXIT_PREFERRED_DELTA_RANGE
-    covered = _shares(result.contracts * OPTION_MULTIPLIER)
+    headline_label = f"Call {primary.number} of {len(result.calls)}" if multi else "Recommended call"
+    if primary.pick_rule == PICK_BY_RESISTANCE:
+        headline_note = "Qualifying strike closest to the resistance zone middle"
+    elif primary.pick_rule == PICK_BY_BREAKEVEN:
+        headline_note = "Lowest qualifying strike at or above breakeven"
+    else:
+        headline_note = f"Qualifying strike closest to {CC_EXIT_TARGET_DELTA:.2f} delta"
     return tc.card(
         **common,
-        headline=tc.item(
-            "Recommended call", _money(pick.strike), f"Qualifying strike closest to {CC_EXIT_TARGET_DELTA:.2f} delta"
+        summary=(
+            f"{len(result.recommended_calls)} of {len(result.calls)} calls qualify. Each call is checked on its own shares."
+            if multi
+            else None
         ),
+        headline=tc.item(headline_label, _money(pick.strike), headline_note),
         headline_side=tc.item(
             "Delta", tc.delta(pick.delta), f"Target {CC_EXIT_TARGET_DELTA:.2f} · preferred {low:.2f} to {high:.2f}"
         ),
         metrics=[
             tc.item(
                 "Net premium / contract",
-                _money(_net_per_contract(result, pick)),
+                _money(pick.net_premium),
                 f"Midpoint less the ${result.fees.option_fee_per_contract:.2f} fee",
             ),
-            tc.item("P&L if assigned", _money(pick.projected_assignment_pnl), _contracts_text(result)),
-            tc.item("Minimum exit strike", _money(result.preferred_min_exit), f"Cost + {CC_EXIT_MIN_GAIN_PCT:g}%, rounded up"),
+            tc.item("P&L if assigned", _money(pick.projected_assignment_pnl), _contracts_text()),
+            _floor_item(primary),
             tc.item("Stock P&L at the strike", _money(pick.stock_pnl), "Before any premium"),
         ],
-        why=_why(result),
-        context=_resistance_block(result.resistance),
+        why=_why(primary),
+        context=_resistance_block(primary.resistance),
         risk={
             "title": "If assigned",
             "text": (
-                f"Your {covered} newest uncovered shares are sold at {_money(pick.strike)}. The "
-                f"{_money(result.preferred_min_exit)} minimum exit is a floor on the strike, not advice that "
-                "selling there is the best move."
+                f"The {_shares(CALL_SHARES)} shares of call {primary.number} are sold at {_money(pick.strike)}. The "
+                f"{_money(primary.floor)} breakeven is a floor on the strike, not advice that selling there is the best move."
             ),
             "stats": [
                 tc.item("Shares held", _shares(result.shares_held)),
                 tc.item("Covered by open calls", _shares(result.covered_shares)),
                 tc.item("Uncovered", _shares(result.uncovered_shares)),
-                tc.item("This call covers", covered),
+                tc.item("This call covers", _shares(CALL_SHARES)),
             ],
         },
         sections=sections,

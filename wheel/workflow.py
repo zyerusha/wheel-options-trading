@@ -56,6 +56,8 @@ def _classify(row: dict[str, Any], earnings_before_expiry: set[str]) -> tuple[st
     last_close = row.get("last_close")
 
     # --- Attention -------------------------------------------------------
+    if dte is not None and dte < 0:
+        return "attention", f"expired {-dte}d ago, but your files show no closing trade yet"
     if itm and dte is not None and dte <= ATTENTION_DTE:
         return "attention", f"in the money, {dte}d to expiry"
     if is_long and dte is not None and dte <= ATTENTION_DTE:
@@ -66,7 +68,7 @@ def _classify(row: dict[str, Any], earnings_before_expiry: set[str]) -> tuple[st
         and last_close is not None
         and last_close < breakeven
     ):
-        return "attention", "shares below the wheel's break-even"
+        return "attention", "shares below the wheel's breakeven"
 
     # --- Take-Profit Candidate ----------------------------------------------
     if (

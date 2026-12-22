@@ -102,13 +102,13 @@ collected is not what lands here — the $100 actually kept is.
 Each time shares are sold or called away, against a specific tax lot:
 
 ```
-realized(disposal) = (sale_price - lot.basis_per_share) × shares_sold
+realized(disposal) = (sale_proceeds_per_share - lot.basis_per_share) × shares_sold
 ```
 
-Lots are matched FIFO (oldest first), with one exception: if a disposal's
-share count matches one open lot's remaining shares exactly, that whole lot
-is used, so "100 shares called away" reads as one lot closing, not a sliver
-off several.
+Lots are matched strictly FIFO (oldest first) for every sale, partial sale and
+call assignment, the broker's default method, so realized and unrealized stock
+P/L split the same way the broker's own lots do. `sale_proceeds_per_share` and
+`basis_per_share` are each row's cash `Amount` per share, fees included.
 
 **Stock P/L for a period** = sum of `realized(disposal)` over every disposal
 whose date falls in that week/month, for lots whose cost basis is known. (A
@@ -153,8 +153,9 @@ expired, or assigned), and only the $100 actually kept, not the $500
 collected. The *Monthly cash flow* card elsewhere on the dashboard dates
 everything to settlement instead (when premium was collected, when a
 buy-to-close debit was paid) and can show a big "cash in" month from
-premium that hasn't been realized yet. The *Cash flow vs. wheel P/L gap*
-card quantifies that difference directly.
+premium that hasn't been realized yet. The *Cash in open option trades*
+chart quantifies that difference directly (option cash minus realized option
+P/L, so dividends and stock P/L stay out of it).
 
 ## Why it's useful
 

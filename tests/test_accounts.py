@@ -212,6 +212,28 @@ class TestAccountRegistry(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0], {"ira", "taxable"})  # every account fed in, not just the one asked for
 
+    def test_single_account_view_does_not_fully_build_other_accounts(self):
+        built = []
+        real_build = Dashboard.build
+
+        def counting_build(dashboard, filters=None):
+            built.append(dashboard)
+            return real_build(dashboard, filters)
+
+        with mock.patch.object(Dashboard, "build", counting_build):
+            self.registry.build("ira")
+        self.assertEqual(built, [self.registry.get("ira")])
+
+    def test_candidate_inputs_match_a_full_build(self):
+        # The single-account view reads these from the other accounts in
+        # place of a full build, so they must be exactly what build() returns.
+        dashboard = self.registry.get("taxable")
+        payload = dashboard.build()
+        inputs = dashboard.csp_candidate_inputs()
+        self.assertEqual(set(inputs), {"csp_candidates", "csp_candidate_history", "csp_to_enter", "support_risk"})
+        for key, value in inputs.items():
+            self.assertEqual(value, payload[key], key)
+
     def test_combined_cycles_are_concatenated_not_merged(self):
         combined = self.registry.build("combined")
         self.assertEqual(combined["portfolio"]["cycles"], 2)
@@ -586,6 +608,14 @@ class TestAccountConfig(unittest.TestCase):
         self.assertEqual(config.opening_balances, {"ira": (date(2024, 1, 1), 50000.0)})
         self.assertEqual(warnings, [])
 
+    def test_a_folder_can_list_several_dated_balances(self):
+        self._write_config({"opening_balances": {"ira": [
+            {"date": "2025-12-31", "balance": 61000}, {"date": "2025-01-02", "balance": 50000}, {"date": "soon"}]}})
+        config, warnings = load_account_config(self.data_dir)
+        self.assertEqual(config.opening_balance("ira"), (date(2025, 1, 2), 50000.0))
+        self.assertEqual(config.account_balances["ira"][-1], (date(2025, 12, 31), 61000.0))
+        self.assertEqual(len(warnings), 1)
+
     def test_opening_balances_invalid_entries_are_skipped_with_a_warning(self):
         self._write_config(
             {
@@ -616,7 +646,7 @@ class TestAccountConfig(unittest.TestCase):
 
         self.assertTrue(payload["benchmark"]["available"])
         opening = payload["benchmark"]["cash_flow_events"][0]
-        self.assertEqual(opening["label"], "Opening balance (configured in accounts.json)")
+        self.assertEqual(opening["label"], "Starting value you entered")
         self.assertEqual(opening["date"], "2025-01-01")
         self.assertAlmostEqual(opening["amount"], 10000.0, places=2)
 

@@ -140,12 +140,16 @@ def wheel_insights(
             f"{metrics.wins} of {decided} finished option trades made money "
             f"({metrics.win_rate_pct:.0f}%), so the strike prices being chosen are working."
         )
-    if metrics.wheel_core_realized_pl > 50 and metrics.premium_received > 0:
-        kept = 100 * metrics.wheel_core_realized_pl / metrics.premium_received
+    # Kept vs collected on finished trades only: premium on still-open legs
+    # isn't kept yet, and realized P&L doesn't include it.
+    wheel_book = metrics.option_books.get("wheel") or {}
+    closed_premium = (wheel_book.get("premium_sold") or 0.0) - (wheel_book.get("open_premium") or 0.0)
+    if metrics.wheel_core_realized_pl > 50 and closed_premium > 0:
+        kept = 100 * metrics.wheel_core_realized_pl / closed_premium
         strengths.append(
-            f"Of the {_money(metrics.premium_received)} collected for selling puts and covered "
-            f"calls, {_money(metrics.wheel_core_realized_pl)} ({kept:.0f}%) was kept after "
-            "buying any of them back."
+            f"Of the {_money(closed_premium)} collected for selling puts and covered "
+            f"calls on finished trades, {_money(metrics.wheel_core_realized_pl)} ({kept:.0f}%) "
+            "was kept after buying any of them back."
         )
     if metrics.hedge_realized_pl > 50:
         strengths.append(
@@ -168,7 +172,7 @@ def wheel_insights(
 
     # ---------------- improvements (ranked by $ impact) ----------------
 
-    if metrics.wheel_core_realized_pl < -50 and metrics.premium_received > 0:
+    if metrics.wheel_core_realized_pl < -50 and closed_premium > 0:
         improvements.append(
             (
                 metrics.wheel_core_realized_pl,
@@ -317,15 +321,18 @@ def portfolio_insights(
     # ---------------- strengths (curated order) ----------------
 
     wr = wheel_return or {}
-    wr_xirr = _num(wr.get("xirr_pct"))
-    wr_bench = _num((wr.get("benchmark") or {}).get("xirr_pct"))
+    # The figures the Net worth tiles show: a yearly rate from one year on, the
+    # plain return for a shorter period.
+    wr_xirr = _num(wr.get("return_pct"))
+    wr_bench = _num((wr.get("benchmark") or {}).get("return_pct"))
+    wr_basis = "a year" if wr.get("return_annualized") else "in total"
     if wr.get("available") and wr_xirr is not None and wr_bench is not None and wr_xirr - wr_bench >= 3:
         added = _num(wr.get("value_added"))
         added_s = f", {_money(added)} ahead" if added else ""
         bench_name = (wr.get("benchmark") or {}).get("name", "SPY")
         strengths.append(
             f"On the capital actually committed to the wheel, counting exactly when each "
-            f"dollar went in and came out, it returned {wr_xirr:.0f}% a year vs {wr_bench:.0f}% "
+            f"dollar went in and came out, it returned {wr_xirr:.0f}% {wr_basis} vs {wr_bench:.0f}% "
             f"for those same dollars, on the same dates, put in {bench_name} instead{added_s}. "
             "(Idle cash and buy-and-hold positions are excluded from both sides.)"
         )

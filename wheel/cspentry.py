@@ -133,7 +133,7 @@ class PutQuote:
     ask: float | None
     implied_volatility: float | None
     # Contract liquidity when the chain reports it; shown, never filtered on
-    # (see docs/DESIGN.md, CSP TO ENTER).
+    # (see docs/strike-recommendations.md).
     open_interest: int | None = None
     volume: int | None = None
 

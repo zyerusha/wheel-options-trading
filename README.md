@@ -146,7 +146,7 @@ Exports are merged and deduplicated without double-counting trades. Repeated fil
 
 For best results, combine exports from the **same account**.
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the merge and deduplication rules.
+See [docs/ingest.md](docs/ingest.md) for the merge and deduplication rules.
 
 ### Portfolio Positions
 
@@ -224,7 +224,7 @@ An optional `data/accounts.json` covers three things that auto-discovery can't:
 
 * **`folders`** — names a folder's account explicitly instead of leaving it to the "whichever snapshot was seen most recently" heuristic, which can pick the wrong one when a folder's own Positions file (or the shared "all accounts" download) lists several. Once named, that folder is filtered to just that account's rows — wherever they're found, including a shared download that physically lives in a different folder — and any other account in the same file is dropped with a warning rather than shown or blended in.
 * **`ignore`** — hides an account everywhere (its own tab and Combined), by account number or by its `Account name` exactly as Fidelity reports it (case-insensitive).
-* **`opening_balances`** — a manual starting point for the Net Worth **S&P 500 benchmark** comparison, keyed by folder the same way as `folders`. That comparison needs two Positions snapshots on different dates to measure a return between; until you've collected a second one, an entry here ("the account was worth this much on this date," from a statement or your own records) stands in for the missing earlier snapshot — and even once you have several, an entry *earlier* than your oldest snapshot stretches the comparison further back than your export history alone allows. Never used for anything but that one comparison — Total value, Capital deployed, and every other current-state figure still come only from real Positions data.
+* **`opening_balances`** — a manual starting point for the Net Worth **S&P 500 benchmark** comparison, keyed by folder the same way as `folders`. That comparison needs two Positions snapshots on different dates to measure a return between; until you've collected a second one, an entry here ("the account was worth this much on this date," from a statement or your own records) stands in for the missing earlier snapshot — and even once you have several, an entry *earlier* than your oldest snapshot stretches the comparison further back than your export history alone allows. A folder can also list several dated values, `[{"date": "2025-01-02", "balance": 50000}, {"date": "2025-12-31", "balance": 61000}]`: the **Whole-account return** for a date range you pick needs the account's value on the first day of that range. Never used for anything but returns — Total value, Capital deployed, and every other current-state figure still come only from real Positions data.
 
 Transaction history is never split by account this way — no column to split it on — so it stays wholly attributed to whichever folder it's found in.
 
@@ -255,7 +255,7 @@ Assignment equity legs are taken from the broker export when available. Otherwis
 
 If shares supporting a covered call predate the available export history, their cost basis is unknown. The tracker reports stock P/L as zero, flags the cycle, and estimates capital at `strike × 100`.
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the accounting and cycle rules.
+See [docs/engine.md](docs/engine.md) and [docs/metrics.md](docs/metrics.md) for the cycle and accounting rules.
 
 ## Dashboard
 
@@ -350,7 +350,7 @@ This section sits above the filter row — it always reflects the full account, 
 * **A money-weighted (XIRR) return** on the actual account, compared against the same dollars invested in SPY on the same dates. Deposits and withdrawals found in the transaction history are replayed into both sides identically, so the comparison isolates whether the strategy beat a buy-and-hold benchmark from whether money happened to arrive before a rally.
 * **Value added** — the dollar difference between the actual account and the SPY simulation, as of the most recent snapshot.
 
-SPY price history is fetched once from a free, no-key public source and cached under `data/`; after the first fetch it works offline. See [docs/DESIGN.md](docs/DESIGN.md) for the cash-flow classification and benchmark-replay methodology.
+SPY price history is fetched once from a free, no-key public source and cached under `data/`; after the first fetch it works offline. See [docs/net-worth-benchmark.md](docs/net-worth-benchmark.md) for the cash-flow classification and benchmark-replay methodology.
 
 ## Reconciliation
 
@@ -478,6 +478,6 @@ Capital is estimated because the supporting shares predate the available export 
 | `wheel/static/`        | Dashboard (Dashboard / Planner / Realized Gains / Trade Log tabs) |
 | `tests/`               | Tests                                          |
 | `Dockerfile` `docker-compose.yml` `docker-compose.hosted.yml` `docker-entrypoint.sh` | Container packaging (see [Docker](#docker)) |
-| `docs/DESIGN.md`       | Detailed design and accounting rules           |
+| `docs/`                | Developer docs, one file per area (start at `docs/README.md`) |
 
-For the detailed implementation decisions, edge cases, validation results, and accounting model, see [docs/DESIGN.md](docs/DESIGN.md).
+For how each part works and where to make changes, start at [docs/README.md](docs/README.md).

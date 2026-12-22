@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.test_engine import tx  # noqa: E402
 from tests.test_trade_log import _trade_log  # noqa: E402
-from wheel.parser import ASSIGNED, BTC, BTO, BUY_STOCK, STC, STO  # noqa: E402
+from wheel.parser import ASSIGNED, BTC, BTO, BUY_STOCK, SELL_STOCK, STC, STO  # noqa: E402
 
 # The complete, real SPCX transaction history for this wheel, in broker-fill
 # order -- extracted once from data/zafrir-ira (IRA_2026.csv +
@@ -141,7 +141,7 @@ class TestSpcxReconciliation(unittest.TestCase):
         self.assertEqual(len(wheel["transactions"]), 66)
         self.assertEqual(wheel["start_date"], "2026-06-16")
         self.assertIsNone(wheel["end_date"])  # still ACTIVE
-        self.assertEqual(wheel["days_active"], 107)
+        self.assertEqual(wheel["days_active"], 108)  # 16 Jun 2026 through the account's last date, both counted
 
     def test_shares_and_cost_basis(self):
         wheel = _spcx_wheel()
@@ -163,10 +163,45 @@ class TestSpcxReconciliation(unittest.TestCase):
         self.assertAlmostEqual(wheel["option_realized_pl"], 802.72, places=2)
         self.assertAlmostEqual(wheel["stock_realized_pl"], 0.0, places=2)
         bridge = {step["label"]: step for step in wheel["pl_bridge"]}
-        self.assertAlmostEqual(bridge["Premium sold"]["delta"], 21628.08, places=2)
-        self.assertAlmostEqual(bridge["Bought back shorts"]["delta"], -20775.95, places=2)
-        self.assertAlmostEqual(bridge["Hedge P&L"]["delta"], -49.41, places=2)
+        # Re-derived from the frozen rows by contract, not from the app:
+        # the Jun 16 $200/$170 put pair opened together is the one spread;
+        # every other long put is a hedge; the rest is the wheel.
+        def cash(symbols, actions=None):
+            return sum(
+                t.amount
+                for t in SPCX_TRANSACTIONS
+                if t.occ_symbol in symbols and (actions is None or t.action in actions)
+            )
+
+        spread = {"SPCX260717P200", "SPCX260717P170"}
+        hedge = {
+            t.occ_symbol for t in SPCX_TRANSACTIONS if t.action == BTO and t.occ_symbol not in spread
+        }
+        open_call = {"SPCX261009C155"}  # sold Oct 1, still open in this frozen history
+        wheel_symbols = {t.occ_symbol for t in SPCX_TRANSACTIONS if t.occ_symbol} - spread - hedge
+        spread_pl = cash(spread)  # every leg of it is closed
+        hedge_pl = cash(hedge)  # every hedge is closed
+        wheel_sold = cash(wheel_symbols, {STO})
+        wheel_bought_back = cash(wheel_symbols, {BTC})
+        wheel_open = cash(open_call, {STO})
+        self.assertAlmostEqual(spread_pl, -1591.76, places=2)
+        self.assertAlmostEqual(hedge_pl, -1164.03, places=2)
+        self.assertAlmostEqual(bridge["Wheel premium sold"]["delta"], wheel_sold, places=2)
+        self.assertAlmostEqual(bridge["Bought back"]["delta"], wheel_bought_back, places=2)
+        self.assertAlmostEqual(bridge["Premium on open options"]["delta"], -wheel_open, places=2)
+        self.assertAlmostEqual(bridge["Spread P&L"]["delta"], spread_pl, places=2)
+        self.assertAlmostEqual(bridge["Hedge P&L"]["delta"], hedge_pl, places=2)
+        self.assertAlmostEqual(
+            wheel_sold + wheel_bought_back - wheel_open + spread_pl + hedge_pl, 802.72, places=2
+        )
         self.assertAlmostEqual(bridge["Option P&L"]["running"], 802.72, places=2)
+        # The three books add back up to every short leg's premium.
+        books = wheel["option_books"]
+        self.assertAlmostEqual(
+            books["wheel"]["premium_sold"] + books["spread"]["premium_sold"] + books["hedge"]["premium_sold"],
+            wheel["gross_premium_received"],
+            places=2,
+        )
 
     def test_stock_mtm_is_the_exact_per_lot_sum_not_the_rounded_average(self):
         """The $856.43 vs. a hand-check's $856.17 is not a bug: the hand-check
@@ -206,7 +241,7 @@ class TestSpcxReconciliation(unittest.TestCase):
 
     def test_profit_per_day_and_pl_per_day_held(self):
         wheel = _spcx_wheel()
-        self.assertAlmostEqual(wheel["profit_per_day"], 7.5, places=2)
+        self.assertAlmostEqual(wheel["profit_per_day"], round(802.72 / 108, 2), places=2)  # 7.43 = $802.72 / 108 open days
         self.assertEqual(wheel["total_days_held"], 304)
         self.assertAlmostEqual(wheel["pl_per_day_held"], 2.64, places=2)
 
@@ -299,7 +334,48 @@ class TestSpcxReconciliation(unittest.TestCase):
         # avg_collateral; the backend's own internal figure has more
         # precision, so this only needs to agree to a few decimal places.
         self.assertAlmostEqual(wheel["annualized_wheel_roc_pct"], expected, places=3)
-        self.assertAlmostEqual(wheel["annualized_wheel_roc_pct"], 8.8, places=1)
+        self.assertAlmostEqual(wheel["annualized_wheel_roc_pct"], 8.72, places=2)
+
+
+class TestSpcxSharesLeaveFifo(unittest.TestCase):
+    """The real Oct 12 2026 call-away of 100 SPCX at $155 (Amount $15,499.68
+    after a $0.32 fee) out of three lots: 1 @ $215, 50 @ $180, 100 @ $140.
+    Share sales always take the oldest shares first (FIFO, Fidelity's default
+    for stocks); no lot is preferred because its size matches the sale."""
+
+    CALL_AWAY = [
+        tx("2026-10-12", ASSIGNED, "SPCX261009C155", 1.0, None, 0.0, row_id=67, as_of="2026-10-09"),
+        tx(
+            "2026-10-12",
+            SELL_STOCK,
+            "SPCX",
+            -100.0,
+            155.0,
+            15499.68,
+            row_id=68,
+            fees=0.32,
+            as_of="2026-10-09",
+            action_raw="YOU SOLD ASSIGNED CALLS AS OF 10-09-26 SPACE EXPL TECHNOLOGIES CORP CL A (SPCX) (Margin)",
+        ),
+    ]
+
+    def setUp(self):
+        (self.wheel,) = _trade_log(SPCX_TRANSACTIONS + self.CALL_AWAY, prices={"SPCX": SPCX_CURRENT_PRICE})["wheels"]
+
+    def test_realized_stock_pl_is_fifo(self):
+        per_share = 15499.68 / 100
+        expected = 1 * (per_share - 215.0) + 50 * (per_share - 180.0) + 49 * (per_share - 140.0)
+        self.assertAlmostEqual(expected, -575.32, places=2)
+        self.assertAlmostEqual(self.wheel["stock_realized_pl"], expected, places=2)
+
+    def test_remaining_shares_are_the_newest(self):
+        remaining = {lot["basis_per_share"]: lot["remaining"] for lot in self.wheel["share_lots"] if lot["remaining"]}
+        self.assertEqual(remaining, {140.0: 51.0})
+
+    def test_exact_size_lot_is_not_preferred(self):
+        # The 100-share $140 lot matches the sale exactly but is the newest.
+        lot_140 = next(lot for lot in self.wheel["share_lots"] if lot["basis_per_share"] == 140.0)
+        self.assertEqual(sum(d["shares"] for d in lot_140["disposals"]), 49.0)
 
 
 if __name__ == "__main__":  # pragma: no cover

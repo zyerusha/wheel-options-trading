@@ -45,7 +45,7 @@ UNCLASSIFIED = "UNCLASSIFIED"
 
 # Ordered most-specific-first, the same idiom as wheel.parser._ACTION_PATTERNS.
 # "DISTRIBUTION NAME/SYMBOL CHANGE" must precede any looser "distribution" rule:
-# it is a corporate-action rename (see docs/DESIGN.md "Corporate actions"), not
+# it is a corporate-action rename (see docs/engine.md "Replay rules"), not
 # cash leaving or entering the account.
 _CASHFLOW_PATTERNS: Sequence[tuple[str, str]] = (
     (r"DISTRIBUTION\s+NAME/SYMBOL\s+CHANGE", INTERNAL),
@@ -56,10 +56,17 @@ _CASHFLOW_PATTERNS: Sequence[tuple[str, str]] = (
     (r"FOREIGN\s+TAX\s+PAID", INTERNAL),
     (r"INTEREST\s+(FULLY\s+)?PAID", INTERNAL),
     (r"DECREASE\s+COLLATERAL|INCREASE\s+COLLATERAL", INTERNAL),
+    (r"(LONG|SHORT)-TERM\s+CAP\s+GAIN|INTEREST\s+EARNED", INTERNAL),
+    (r"REVERSE\s+SPLIT", INTERNAL),
+    # Share lending and cash/margin moves inside one account.
+    (r"YOU\s+LOANED|LOAN\s+RETURNED|JOURNALED\s+JNL\s+VS\s+A/C\s+TYPES", INTERNAL),
+    # Between accounts, cash or shares: money in for one, out for the other.
+    (r"TRANSFERRED\s+FROM\b", EXTERNAL_IN),
+    (r"TRANSFERRED\s+TO\b", EXTERNAL_OUT),
     (r"TRANSFER\s+OF\s+ASSETS.*(RECEIVED|DEPOSIT)", EXTERNAL_IN),
     (r"TRANSFER\s+OF\s+ASSETS.*(SENT|DELIVERED|WITHDRAWN)", EXTERNAL_OUT),
     (r"(CASH|ELECTRONIC|WIRE|CHECK).*(RECEIVED|DEPOSIT)", EXTERNAL_IN),
-    (r"(CASH|ELECTRONIC|WIRE|CHECK).*(SENT|WITHDRAWAL|DISBURSEMENT)", EXTERNAL_OUT),
+    (r"(CASH|ELECTRONIC|WIRE|CHECK).*(SENT|PAID|WITHDRAWAL|DISBURSEMENT)", EXTERNAL_OUT),
     (r"DIRECT\s+DEPOSIT", EXTERNAL_IN),
     (r"CONTRIBUTION", EXTERNAL_IN),
     (r"ROLLOVER", EXTERNAL_IN),
@@ -73,6 +80,17 @@ def classify_cashflow(action_raw: str) -> str:
         if re.search(pattern, text):
             return category
     return UNCLASSIFIED
+
+
+_COUNTERPARTY_RE = re.compile(r"TRANSFERRED\s+(?:FROM|TO)\s+VS\s+([A-Z0-9]{3})-?([0-9]{6})\b", re.IGNORECASE)
+
+
+def counterparty_account(action_raw: str) -> str | None:
+    """The other account number named by a transfer row, e.g. ``X43128422``
+    from "TRANSFERRED FROM VS X43-128422-1 (Cash)"; ``None`` if none is named.
+    """
+    match = _COUNTERPARTY_RE.search(action_raw or "")
+    return (match.group(1) + match.group(2)).upper() if match else None
 
 
 @dataclass(frozen=True)
@@ -234,6 +252,140 @@ def xirr(
     return _bisect_xirr(flows, t0, tol=tol * scale, max_iterations=200)
 
 
+# Under a year, a yearly rate assumes the same result repeats all year (a 10%
+# loss in four months reads as -29%), so the plain return is shown instead.
+MIN_DAYS_TO_ANNUALIZE = 365
+
+
+def headline_return(xirr_pct: float | None, start: date, end: date) -> tuple[float | None, bool]:
+    """``(return %, is_annualized)`` to show for a period: the XIRR itself from
+    one year on, otherwise the same rate over just the days in the period.
+    """
+    days = (end - start).days
+    if days >= MIN_DAYS_TO_ANNUALIZE or xirr_pct is None:
+        return xirr_pct, days >= MIN_DAYS_TO_ANNUALIZE
+    return 100.0 * ((1.0 + xirr_pct / 100.0) ** (days / 365.0) - 1.0), False
+
+
+# How far from a selected range's first or last day an account value may be
+# dated and still stand for it (year ends and exports fall on weekends).
+RANGE_VALUE_TOLERANCE_DAYS = 7
+
+
+@dataclass(frozen=True)
+class AccountBalance:
+    """The whole account's value on one day, and where it came from."""
+
+    day: date
+    value: float
+    source: str
+
+
+@dataclass(frozen=True)
+class ReturnWindow:
+    """The two account values a return is measured between. ``missing``: the
+    day whose account value is not on file, when the range can't be measured."""
+
+    opening: AccountBalance | None = None
+    closing: AccountBalance | None = None
+    missing: date | None = None
+
+
+def return_window(
+    balances: Sequence[AccountBalance],
+    start: date | None,
+    end: date | None,
+    first_activity: date | None,
+) -> ReturnWindow:
+    """The account values that bound ``start``..``end`` (``None`` = open).
+
+    Only a value dated within ``RANGE_VALUE_TOLERANCE_DAYS`` of the range's
+    edge stands for that edge: a value from months away would report another
+    period's return as this one's. Two edges need no such match: a range
+    starting before the account did (no activity before its first value) opens
+    at that first value, and a range running past the last value closes there.
+    """
+    ordered = sorted(balances, key=lambda balance: balance.day)
+    if not ordered:
+        return ReturnWindow(missing=start or end)
+
+    def near(day: date) -> AccountBalance | None:
+        closest = min(ordered, key=lambda balance: abs((balance.day - day).days))
+        return closest if abs((closest.day - day).days) <= RANGE_VALUE_TOLERANCE_DAYS else None
+
+    first, last = ordered[0], ordered[-1]
+    if start is None:
+        opening = first
+    else:
+        opening = near(start)
+        account_is_newer = start < first.day and (first_activity is None or first_activity >= first.day)
+        if opening is None and account_is_newer:
+            opening = first
+    closing = last if end is None or end >= last.day else near(end)
+    if opening is None:
+        return ReturnWindow(missing=start)
+    if closing is None:
+        return ReturnWindow(missing=end)
+    if closing.day <= opening.day:
+        # One value can't measure a change: the later edge is the missing one.
+        return ReturnWindow(missing=end or start)
+    return ReturnWindow(opening, closing)
+
+
+def account_return(
+    events: Sequence[CashFlowEvent], end_value: float, as_of: date, *, range_selected: bool
+) -> dict[str, object]:
+    """The whole-account return payload. ``events`` hold the opening value(s)
+    (kind ``OPENING_BALANCE``) and every later deposit (+) or withdrawal (-).
+
+    ``total_return_pct`` is the money-weighted return over the period itself.
+    ``yearly_return_pct`` is the same return per full year, only for a period
+    of at least one year. The headline is the total when a date range was
+    selected, and otherwise the yearly figure when there is one.
+    """
+    start = min(event.date for event in events)
+    days = (as_of - start).days
+    yearly_pct = xirr([(event.date, -event.amount) for event in events] + [(as_of, end_value)])
+    total_pct = None if yearly_pct is None else 100.0 * ((1.0 + yearly_pct / 100.0) ** (days / 365.0) - 1.0)
+    if days < MIN_DAYS_TO_ANNUALIZE:
+        yearly_pct = None
+    show_yearly = not range_selected and yearly_pct is not None
+    moves = [event for event in events if event.kind != "OPENING_BALANCE"]
+    start_value = sum(event.amount for event in events if event.kind == "OPENING_BALANCE")
+    net_moved = sum(event.amount for event in moves)
+
+    def rounded(number: float | None) -> float | None:
+        return None if number is None else round(number, 2)
+
+    return {
+        "available": total_pct is not None,
+        "range_selected": range_selected,
+        "period_start": start.isoformat(),
+        "as_of": as_of.isoformat(),
+        "days": days,
+        "start_value": rounded(start_value),
+        "start_sources": sorted({event.source for event in events if event.kind == "OPENING_BALANCE"}),
+        "net_moved": rounded(net_moved),
+        "moves": len(moves),
+        "end_value": rounded(end_value),
+        "gain": rounded(end_value - start_value - net_moved),
+        "total_return_pct": rounded(total_pct),
+        "yearly_return_pct": rounded(yearly_pct),
+        "headline_pct": rounded(yearly_pct if show_yearly else total_pct),
+        "headline_is_yearly": show_yearly,
+        "cash_flow_events": [
+            {
+                "date": event.date.isoformat(),
+                "amount": event.amount,
+                "label": event.label,
+                "source": event.source,
+                "kind": event.kind,
+            }
+            for event in events
+        ],
+    }
+
+
 # --------------------------------------------------------------------------
 # Benchmark replay
 # --------------------------------------------------------------------------
@@ -277,6 +429,26 @@ def simulate_benchmark_series(
         result[valuation_date] = shares * final_price.close
 
     return result
+
+
+def replay_goes_negative(
+    cash_flows: Sequence[CashFlowEvent], price_lookup: Callable[[date], object]
+) -> bool:
+    """Whether following ``cash_flows`` would mean withdrawing more than the
+    index position holds. The replay is then short the index, and its result
+    says nothing about buying and holding it.
+    """
+    shares_by_day: dict[date, float] = {}
+    for event in cash_flows:
+        price = price_lookup(event.date)
+        if price is not None:
+            shares_by_day[event.date] = shares_by_day.get(event.date, 0.0) + event.amount / price.close
+    shares = 0.0
+    for day in sorted(shares_by_day):
+        shares += shares_by_day[day]
+        if shares * price_lookup(day).close < -1.0:  # a dollar of rounding is not a short
+            return True
+    return False
 
 
 def simulate_benchmark(

@@ -21,18 +21,22 @@ from wheel.marketdata import (  # noqa: E402
     MarketDataError,
     PricePoint,
     _default_cache_path,
+    _cache_ends_mid_session,
     _leverage_kind,
     _most_recent_session_day,
+    _to_eastern,
     _sessions_elapsed,
     get_fundamentals,
     get_last_prices,
     get_price_series,
+    latest_completed_session,
     load_cache,
     parse_yahoo_chart,
     parse_yahoo_option_chain,
     parse_yahoo_quotes,
     price_on_or_before,
     save_cache,
+    stable_nav,
     yahoo_chart_url,
 )
 
@@ -219,6 +223,32 @@ class TestGetPriceSeries(unittest.TestCase):
             self.assertEqual(warnings, [])
             self.assertEqual(len(points), 3)
 
+    def test_default_fetches_the_latest_completed_close(self):
+        """A cache one session behind the latest completed session is stale
+        by default: that close has posted and must not wait a further day."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = self._cache_path(tmp)
+            behind = latest_completed_session() - timedelta(days=1)
+            while behind.weekday() >= 5:
+                behind -= timedelta(days=1)
+            save_cache([PricePoint(day=behind, close=100.0)], cache_path)
+            calls = []
+
+            def fetch():
+                calls.append(1)
+                return YAHOO_SAMPLE
+
+            get_price_series(fetch=fetch, cache_path=cache_path)
+            self.assertEqual(calls, [1])
+
+    def test_cache_at_the_latest_completed_close_is_fresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = self._cache_path(tmp)
+            save_cache([PricePoint(day=latest_completed_session(), close=100.0)], cache_path)
+            calls = []
+            get_price_series(fetch=lambda: calls.append(1) or YAHOO_SAMPLE, cache_path=cache_path)
+            self.assertEqual(calls, [])
+
     def test_cache_within_one_session_is_not_stale(self):
         """The cache's last point is one weekday behind today: no refetch --
         the same tolerance the old calendar-day rule gave, now session-aware
@@ -295,6 +325,88 @@ class TestMostRecentSessionDay(unittest.TestCase):
         after_close = datetime(2026, 8, 29, 18, 0)  # Sat
         self.assertEqual(_most_recent_session_day(before_close), date(2026, 8, 28))
         self.assertEqual(_most_recent_session_day(after_close), date(2026, 8, 28))
+
+
+class TestEasternClock(unittest.TestCase):
+    """Market-close checks run on New York time whatever this machine's
+    timezone is (the cache bug: a Pacific-time box saved 3:28pm Eastern
+    prices as the close)."""
+
+    def test_winter_is_utc_minus_5(self):
+        moment = datetime(2026, 12, 18, 20, 28, tzinfo=timezone.utc)  # 12:28pm Pacific
+        self.assertEqual(_to_eastern(moment), datetime(2026, 12, 18, 15, 28))
+
+    def test_summer_is_utc_minus_4(self):
+        moment = datetime(2026, 8, 26, 20, 30, tzinfo=timezone.utc)
+        self.assertEqual(_to_eastern(moment), datetime(2026, 8, 26, 16, 30))
+
+    def test_daylight_saving_switches_at_2am_local(self):
+        # 2026: DST starts Sun Mar 8 (7:00 UTC), ends Sun Nov 1 (6:00 UTC).
+        self.assertEqual(_to_eastern(datetime(2026, 3, 8, 6, 59, tzinfo=timezone.utc)), datetime(2026, 3, 8, 1, 59))
+        self.assertEqual(_to_eastern(datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)), datetime(2026, 3, 8, 3, 0))
+        self.assertEqual(_to_eastern(datetime(2026, 11, 1, 5, 59, tzinfo=timezone.utc)), datetime(2026, 11, 1, 1, 59))
+        self.assertEqual(_to_eastern(datetime(2026, 11, 1, 6, 0, tzinfo=timezone.utc)), datetime(2026, 11, 1, 1, 0))
+
+    def test_pacific_noon_is_still_trading(self):
+        eastern = _to_eastern(datetime(2026, 12, 18, 20, 28, tzinfo=timezone.utc))
+        self.assertEqual(_most_recent_session_day(eastern), date(2026, 12, 17))
+
+
+class TestMidSessionCache(unittest.TestCase):
+    @staticmethod
+    def _write(tmp, day, written_utc):
+        path = os.path.join(tmp, "cache.csv")
+        save_cache([PricePoint(day=date(2026, 12, 17), close=133.92), PricePoint(day=day, close=136.695)], path)
+        stamp = written_utc.timestamp()
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def test_bar_written_before_its_close_is_intraday(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, date(2026, 12, 18), datetime(2026, 12, 18, 20, 28, tzinfo=timezone.utc))
+            self.assertTrue(_cache_ends_mid_session(load_cache(path), path))
+
+    def test_bar_written_after_its_close_is_final(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, date(2026, 12, 18), datetime(2026, 12, 18, 21, 5, tzinfo=timezone.utc))
+            self.assertFalse(_cache_ends_mid_session(load_cache(path), path))
+
+    def test_intraday_bar_is_refetched_once_its_session_closed(self):
+        # max_age_days is huge so only the mid-session rule can make it stale.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, date(2026, 12, 18), datetime(2026, 12, 18, 20, 28, tzinfo=timezone.utc))
+            calls = []
+
+            def fetch():
+                calls.append(1)
+                return YAHOO_SAMPLE
+
+            get_price_series(fetch=fetch, cache_path=path, max_age_days=10**6)
+            self.assertEqual(calls, [1])
+
+    def test_final_bar_is_not_refetched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(tmp, date(2026, 12, 18), datetime(2026, 12, 18, 21, 5, tzinfo=timezone.utc))
+            calls = []
+            get_price_series(fetch=lambda: calls.append(1) or YAHOO_SAMPLE, cache_path=path, max_age_days=10**6)
+            self.assertEqual(calls, [])
+
+
+class TestStableNav(unittest.TestCase):
+    """The fixed $1.00 share price of a listed government money-market fund."""
+
+    ONE_DOLLAR = [PricePoint(date(2026, 12, 16), 1.0), PricePoint(date(2026, 12, 17), 1.0)]
+
+    def test_listed_fund_is_one_dollar(self):
+        self.assertEqual(stable_nav("SPAXX", self.ONE_DOLLAR), 1.0)
+        self.assertEqual(stable_nav("spaxx", []), 1.0)
+
+    def test_any_other_ticker_has_no_fixed_price(self):
+        # Even one whose closes all happen to be $1.00.
+        self.assertIsNone(stable_nav("AAA", self.ONE_DOLLAR))
+
+    def test_a_fetched_close_off_one_dollar_disables_the_rule(self):
+        self.assertIsNone(stable_nav("SPAXX", [*self.ONE_DOLLAR, PricePoint(date(2026, 12, 18), 0.9970)]))
 
 
 class TestSessionsElapsed(unittest.TestCase):
@@ -673,6 +785,29 @@ class TestParseYahooOptionChain(unittest.TestCase):
         self.assertIsNone(contract.volume)
         bare = parse_yahoo_option_chain(_option_chain_payload("AAPL", self.EXPIRY, calls=[_contract(150.0)]), self.EXPIRY)
         self.assertIsNone(bare.contract(150.0, "C").open_interest)
+
+    def test_option_prices_are_timed_by_the_newest_trade_not_the_stock_quote(self):
+        """Yahoo's stock price is real-time but its option prices run on the
+        ~15-minute-delayed feed (SPY 2026-11-13: stock at 17:10:53, the
+        busiest puts last traded 16:55). The options' age must come from the
+        contracts, never from the stock's regularMarketTime."""
+        older = int(datetime(2026, 6, 1, 16, 55, 18, tzinfo=timezone.utc).timestamp())
+        newest = int(datetime(2026, 6, 1, 16, 55, 38, tzinfo=timezone.utc).timestamp())
+        payload = _option_chain_payload(
+            "AAPL",
+            self.EXPIRY,
+            calls=[_contract(150.0, last_trade_epoch=older)],
+            puts=[_contract(150.0, last_trade_epoch=newest, symbol="AAPL260619P00150000"), _contract(140.0)],
+        )
+        snap = parse_yahoo_option_chain(payload, self.EXPIRY)
+        self.assertEqual(snap.options_as_of, datetime(2026, 6, 1, 16, 55, 38, tzinfo=timezone.utc))
+        self.assertNotEqual(snap.options_as_of, snap.underlying_time)
+
+    def test_option_prices_time_is_none_when_no_contract_traded(self):
+        payload = _option_chain_payload("AAPL", self.EXPIRY, calls=[_contract(150.0)])
+        snap = parse_yahoo_option_chain(payload, self.EXPIRY)
+        self.assertIsNotNone(snap.underlying_time)
+        self.assertIsNone(snap.options_as_of)
 
     def test_missing_last_trade_date_is_none(self):
         payload = _option_chain_payload("AAPL", self.EXPIRY, calls=[_contract(150.0)])
