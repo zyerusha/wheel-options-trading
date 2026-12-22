@@ -56,6 +56,17 @@ def _call(strike: float, delta: float, *, bid: float = 2.0, ask: float = 2.2, sp
 JXN_BLOCKS = [ShareBlock(300, 58.12), ShareBlock(100, 135.0)]
 
 
+def wheel_breakeven_of(blocks) -> float:
+    """The Wheel Breakeven of shares that are the whole wheel: their cost less the
+    option cash they earned, averaged over every share. For one lot this is the
+    lot's own breakeven, so single-lot tests read the same as before."""
+    costed = [block for block in blocks if block.cost_per_share is not None]
+    shares = sum(block.shares for block in costed)
+    if shares == 0:
+        return None
+    return sum(block.shares * (block.cost_per_share - block.prior_credit_per_share) for block in costed) / shares
+
+
 def _run(
     blocks=JXN_BLOCKS,
     covered=300,
@@ -66,11 +77,14 @@ def _run(
     chain_reason=None,
     chain=True,
     fees=FeeModel(),
-    position_breakeven=None,
+    position_breakeven="wheel",
     resistance=None,
 ):
-    """``position_breakeven``: the whole wheel's Wheel Breakeven, which alone decides "underwater".
-    None (not underwater) unless a test is about the underwater path."""
+    """``position_breakeven``: the whole wheel's Wheel Breakeven, which sets every
+    call's strike floor and decides "underwater". Defaults to the Wheel Breakeven of
+    ``blocks`` (the wheel is just these shares); pass None for an unknown one."""
+    if position_breakeven == "wheel":
+        position_breakeven = wheel_breakeven_of(blocks)
     return calculate_cc_to_exit(
         fees=fees,
         share_blocks=blocks,
@@ -122,21 +136,37 @@ class TestUnderwaterFloor(unittest.TestCase):
     """Price below the lot's breakeven: the floor is the breakeven (no 2%), the
     pick is the lowest qualifying strike at or above it, and resistance is not used."""
 
-    def test_floor_is_the_breakeven_rounded_up_with_no_cushion(self):
-        blocks = [ShareBlock(100, 135.0, prior_credit_per_share=3.39)]  # breakeven 131.61
+    def test_floor_is_the_wheel_breakeven_rounded_up_with_no_cushion(self):
+        blocks = [ShareBlock(100, 135.0, prior_credit_per_share=3.39)]  # lot breakeven 131.61, not used for the floor
         result = _run(blocks, covered=0, calls=[_call(135, 0.40), _call(140, 0.27)], position_breakeven=140.0)
         self.assertTrue(result.primary.underwater)
-        self.assertAlmostEqual(result.primary.breakeven_per_share, 131.61)
-        self.assertEqual(result.primary.floor, 132.0)  # 131.61 rounded up to $0.50
+        self.assertEqual(result.primary.floor, 140.0)  # the Wheel Breakeven as given, rounded up to $0.50
 
     def test_pick_is_the_lowest_qualifying_strike_at_or_above_breakeven(self):
         result = _run(calls=[_call(135, 0.40), _call(140, 0.27), _call(145, 0.17)], position_breakeven=135.0)
         self.assertEqual(result.primary.pick_rule, ccexit.PICK_BY_BREAKEVEN)
         self.assertEqual(result.strike, 135.0)  # not the 0.30-delta strike, and not resistance
 
+    def test_underwater_pick_is_the_lowest_strike_at_or_above_the_wheel_breakeven(self):
+        # Stock $138, Wheel Breakeven $141.70. The $140 and $141 calls qualify and sit above the
+        # stock, but they are below the Wheel Breakeven, so the pick is $142.
+        result = _run(
+            calls=[_call(135, 0.45), _call(140, 0.35), _call(141, 0.32), _call(142, 0.28)],
+            price=138.0,
+            position_breakeven=141.7,
+        )
+        self.assertEqual(result.primary.pick_rule, ccexit.PICK_BY_BREAKEVEN)
+        self.assertEqual(result.strike, 142.0)
+
+    def test_underwater_with_no_qualifying_strike_at_or_above_the_wheel_breakeven_says_so(self):
+        result = _run(calls=[_call(135, 0.45), _call(140, 0.35)], price=138.0, position_breakeven=141.7)
+        self.assertEqual(result.status, ccexit.STATUS_NO_QUALIFYING)
+        self.assertIn("Wheel Breakeven", result.reason)
+
     def test_resistance_is_not_used_when_underwater(self):
-        # Cost $135, stock $130 (underwater). Resistance zone $137-$139 would pull the
-        # pick to $138 (nearest the zone middle); the breakeven rule picks $135 instead.
+        # Cost $135, stock $130, Wheel Breakeven $140 (underwater). Resistance zone $137-$139
+        # would pull the pick to $138 (nearest the zone middle); the Wheel Breakeven rule picks
+        # the lowest strike at or above $140 instead, which is $145.
         result = calculate_cc_to_exit(
             fees=FeeModel(),
             share_blocks=[ShareBlock(100, 135.0)],
@@ -150,12 +180,12 @@ class TestUnderwaterFloor(unittest.TestCase):
             resistance=_analysis(_zone(137.0, 139.0)),
         )
         self.assertEqual(result.primary.pick_rule, ccexit.PICK_BY_BREAKEVEN)
-        self.assertEqual(result.strike, 135.0)
+        self.assertEqual(result.strike, 145.0)
 
     def test_no_strike_at_breakeven_is_no_qualifying_with_the_breakeven_reason(self):
-        result = _run(calls=[_call(130, 0.50)])  # below the $135 breakeven
+        result = _run([ShareBlock(100, 135.0)], covered=0, calls=[_call(130, 0.50)])  # below the $135 Wheel Breakeven
         self.assertEqual(result.status, ccexit.STATUS_NO_QUALIFYING)
-        self.assertEqual(result.reason, "Every listed call strike is below the $135.00 breakeven.")
+        self.assertEqual(result.reason, "Every listed call strike is below the $135.00 Wheel Breakeven.")
 
     def test_the_card_names_the_breakeven(self):
         card = tooltip_card(_run(calls=[_call(135, 0.40)]))
@@ -183,14 +213,14 @@ class TestPositionBreakevenIsDisplayAndUnderwaterOnly(unittest.TestCase):
             position_breakeven=position_breakeven,
         )
 
-    def test_it_never_changes_the_floor_or_the_assignment_check(self):
-        with_position = self._calc(83.87)
-        without_position = self._calc(None)
-        self.assertEqual(with_position.primary.floor, without_position.primary.floor)
-        self.assertEqual(
-            [(c.strike, c.projected_assignment_pnl) for c in with_position.primary.candidates],
-            [(c.strike, c.projected_assignment_pnl) for c in without_position.primary.candidates],
-        )
+    def test_the_wheel_breakeven_sets_the_floor_but_not_the_assignment_pnl(self):
+        # The floor moves with the Wheel Breakeven; each strike's P&L if assigned does not.
+        low = self._calc(83.87)
+        high = self._calc(90.0)
+        self.assertEqual((low.primary.floor, high.primary.floor), (84.0, 90.0))
+        by_strike = {c.strike: c.projected_assignment_pnl for c in high.primary.candidates}
+        for candidate in low.primary.candidates:
+            self.assertEqual(candidate.projected_assignment_pnl, by_strike[candidate.strike])
 
     def test_stock_below_it_turns_off_resistance(self):
         self.assertTrue(self._calc(200.0, price=125.0).primary.underwater)
@@ -199,9 +229,10 @@ class TestPositionBreakevenIsDisplayAndUnderwaterOnly(unittest.TestCase):
     def test_the_calculation_section_shows_both_breakevens_with_their_purpose(self):
         calc = self._calc(83.87)
         rows = dict(ccexit._calculation_section(calc, calc.primary)["rows"])
-        self.assertIn("$135.00 cost - $3.39 earlier premium a share = $131.61", rows["Assignment breakeven (covered shares)"])
-        self.assertIn("$83.87", rows["Position breakeven (all shares)"])
-        self.assertIn("resistance is not used", rows["Position breakeven (all shares)"])
+        self.assertNotIn("Assignment breakeven (covered shares)", rows)
+        self.assertIn("$83.87", rows["Wheel Breakeven"])
+        self.assertIn("resistance is not used", rows["Wheel Breakeven"])
+        self.assertEqual(rows["Strike floor"], "Wheel Breakeven, rounded up to $84.00")
 
 
 class TestWheelUnderwaterDecidesResistance(unittest.TestCase):
@@ -227,11 +258,11 @@ class TestWheelUnderwaterDecidesResistance(unittest.TestCase):
         # Spot 329.13: 380 sits inside the zone and qualifies; 350 is the lowest qualifying strike.
         return [_call(k, d, spot=329.13) for k, d in [(340, 0.41), (350, 0.32), (380, 0.12)]]
 
-    def test_lot_underwater_but_wheel_not_uses_resistance_and_keeps_the_lot_floor(self):
+    def test_wheel_breakeven_sets_the_floor_and_decides_resistance(self):
         result = _run(self.BLOCKS, covered=0, calls=self._calls(), price=329.13,
                       position_breakeven=212.64, resistance=self._zone())
         primary = result.primary
-        self.assertEqual(primary.floor, 344.5)  # the lot's breakeven, rounded up
+        self.assertEqual(primary.floor, 213.0)  # the Wheel Breakeven $212.64, rounded up
         self.assertFalse(primary.underwater)
         self.assertEqual(primary.pick_rule, ccexit.PICK_BY_RESISTANCE)
         self.assertEqual(primary.strike, 380.0)
@@ -260,9 +291,9 @@ class TestPerCallAllocation(unittest.TestCase):
         result = self._run_three_lots([_call(137, 0.35, spot=150.0), _call(150, 0.25, spot=150.0)])
         first, second, third = result.calls
         self.assertEqual([c.lot_cost for c in result.calls], [120.0, 135.0, 145.0])
-        self.assertEqual([c.floor for c in result.calls], [120.0, 135.0, 145.0])
+        self.assertEqual([c.floor for c in result.calls], [133.5, 133.5, 133.5])  # one Wheel Breakeven for every call
         by_strike = {c.strike: c for c in third.candidates}
-        self.assertIn("breakeven", by_strike[137.0].rejected_reason)  # below its own $145 breakeven
+        self.assertIn("lose", by_strike[137.0].rejected_reason)  # lot C's own P&L check
         self.assertTrue(first.qualifies)
         self.assertIn(137.0, [c.strike for c in first.candidates if c.qualifies])
         # Lot C can still qualify at $150, but never at $137.
@@ -303,7 +334,7 @@ class TestPerCallAllocation(unittest.TestCase):
         self.assertEqual(payload["cc_to_exit_calls_qualifying"], 2)
         calls = payload["cc_to_exit_detail"]["calls"]
         self.assertEqual([c["number"] for c in calls], [1, 2, 3])
-        self.assertEqual([c["strike_floor"] for c in calls], [120.0, 135.0, 145.0])
+        self.assertEqual([c["strike_floor"] for c in calls], [133.5, 133.5, 133.5])
         self.assertIsNone(calls[2]["strike"])  # lot C: no qualifying strike
         self.assertEqual(payload["cc_to_exit_detail"]["primary_call"], 1)
 
@@ -327,8 +358,7 @@ class TestJxnScenario(unittest.TestCase):
         # The stock ($130.58) is below the $135 breakeven of these shares. The floor
         # is that breakeven; there is no separate minimum exit any more. See TestUnderwater.
         self.assertTrue(self.result.primary.underwater)
-        self.assertEqual(self.result.primary.floor, 135.0)
-        self.assertAlmostEqual(self.result.primary.breakeven_per_share, 135.0)
+        self.assertEqual(self.result.primary.floor, 135.0)  # the Wheel Breakeven, rounded up
 
     def test_recommendation_is_the_lowest_strike_at_or_above_breakeven(self):
         self.assertEqual(self.result.status, ccexit.STATUS_RECOMMENDED)
@@ -364,7 +394,7 @@ class TestDeltaSelection(unittest.TestCase):
         result = _run(blocks, covered=0, calls=calls, price=129.5)
         self.assertEqual(result.strike, 135.0)
         rejected = {c.strike: c.rejected_reason for c in result.primary.candidates}
-        self.assertIn("breakeven", rejected[130.0])
+        self.assertIn("Wheel Breakeven", rejected[130.0])
 
     def test_closest_to_030_among_qualifying_strikes_when_price_is_far_above_cost(self):
         # Cost $100 (minimum $102) with the stock at $130: every strike from
@@ -447,6 +477,7 @@ class TestProfitabilityInvariant(unittest.TestCase):
                 calls=calls,
                 risk_free_rate=RATE,
                 fees=fees,
+                position_breakeven=wheel_breakeven_of(blocks),
             )
             for call in result.recommended_calls:
                 recommended += 1
@@ -492,6 +523,7 @@ def _run_rule(calls, zones, price=RULE_PRICE):
     return calculate_cc_to_exit(
         fees=FeeModel(),
         share_blocks=RULE_BLOCKS,
+        position_breakeven=wheel_breakeven_of(RULE_BLOCKS),
         covered_shares=0,
         current_price=price,
         expiry=EXPIRY,
@@ -627,7 +659,7 @@ class TestStatuses(unittest.TestCase):
         result = _run(chain=False, chain_reason="Option prices for JXN 2026-11-20 couldn't be loaded.")
         self.assertEqual(result.status, ccexit.STATUS_NO_QUALIFYING)
         self.assertIn("couldn't be loaded", result.reason)
-        self.assertEqual(result.primary.floor, 135.0)  # underwater: the breakeven floor
+        self.assertEqual(result.primary.floor, 77.5)  # the Wheel Breakeven of the JXN shares, $77.09 rounded up
 
     def test_no_current_price(self):
         result = _run(calls=[_call(140, 0.30)], price=None)
@@ -694,7 +726,7 @@ class TestExplanation(unittest.TestCase):
             "Covered by open calls: 300",
             "Uncovered: 100",
             "Cost of those shares: $128.00 a share",
-            "$128.00 cost - $0.00 earlier premium a share = $128.00",
+            "Wheel Breakeven, rounded up to $76.00",
             "Strike floor",
             "Target 0.30",
             "$130.00 |",
@@ -760,7 +792,7 @@ class TestRejectionReasonsMatchTheFilter(unittest.TestCase):
     def test_every_strike_below_the_breakeven(self):
         result = _run_above(calls=[_above(125, 0.55)])
         self.assertEqual(result.status, ccexit.STATUS_NO_QUALIFYING)
-        self.assertEqual(result.reason, "Every listed call strike is below the $128.00 breakeven.")
+        self.assertEqual(result.reason, "Every listed call strike is below the $128.00 Wheel Breakeven.")
 
     def test_losses_at_the_breakeven_are_named_as_losses(self):
         # Breakeven $134; the $0.005 mid is worth $0.50 a contract, under the $0.65 fee.

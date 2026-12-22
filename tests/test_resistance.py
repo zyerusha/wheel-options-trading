@@ -196,7 +196,7 @@ def _call(strike: float, delta: float, *, spot: float = PRICE) -> CallQuote:
 
 def _run(resistance):
     return calculate_cc_to_exit(
-        share_blocks=[ShareBlock(100, 130.0)],
+        share_blocks=[ShareBlock(100, 130.0)], position_breakeven=130.0,
         covered_shares=0,
         current_price=PRICE,
         expiry=EXPIRY,
@@ -224,7 +224,7 @@ class TestRecommendationIsUnchanged(unittest.TestCase):
 
     def test_no_pick_has_no_resistance_context(self):
         result = calculate_cc_to_exit(
-            share_blocks=[ShareBlock(100, 130.0)], covered_shares=0, current_price=PRICE, expiry=EXPIRY,
+            share_blocks=[ShareBlock(100, 130.0)], position_breakeven=130.0, covered_shares=0, current_price=PRICE, expiry=EXPIRY,
             today=TODAY, calls=None, resistance=ceiling_analysis(),
         )
         self.assertIsNone(result.primary.resistance)
@@ -272,7 +272,7 @@ class TestStrikeGuidance(unittest.TestCase):
         flat = pricezones.analyze(bars_through([(0, 100), (260, 160)]), pricezones.RESISTANCE)
         neutral = ccexit.strike_guidance(resistance_context(flat, 165.0, 160.0), 165.0)
         self.assertEqual((neutral.position, neutral.label), (ccexit.GUIDE_NONE, "None found"))
-        self.assertEqual(neutral.text, "Decide using delta, profitability and the breakeven.")
+        self.assertEqual(neutral.text, "Decide using delta, profitability and the Wheel Breakeven.")
 
     def test_sentences_are_short_and_never_repeat_zone_prices(self):
         for strike in (145.0, 151.0, 155.0, 175.0):
@@ -299,12 +299,12 @@ class TestStrikeGuidance(unittest.TestCase):
 
     def test_rejected_strikes_stay_rejected_with_no_advice(self):
         result = calculate_cc_to_exit(
-            share_blocks=[ShareBlock(100, 130.0)], covered_shares=0, current_price=PRICE, expiry=EXPIRY,
+            share_blocks=[ShareBlock(100, 130.0)], position_breakeven=130.0, covered_shares=0, current_price=PRICE, expiry=EXPIRY,
             today=TODAY, calls=(_call(125, 0.70), _call(150, 0.30)), risk_free_rate=0.045,
             resistance=ceiling_analysis(),
         )
         rejected = next(c for c in result.primary.candidates if c.strike == 125)
-        self.assertIn("breakeven", rejected.rejected_reason)
+        self.assertIn("Wheel Breakeven", rejected.rejected_reason)
         self.assertIsNone(ccexit.candidate_guidance(result, rejected))
         row = next(r for r in tooltip_card(result)["sections"][0]["table"]["rows"] if r["cells"][0] == "$125.00")
         self.assertEqual((row["cells"][-2], row["result"], row["reason_label"]), ("-", "Rejected", None))

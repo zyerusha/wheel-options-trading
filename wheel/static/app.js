@@ -10086,7 +10086,6 @@ const CC_CAND_COLUMNS = [
   { key: 'underlying', label: 'Symbol', left: true },
   { key: 'cc_to_exit', label: 'CC TO EXIT' },
   { key: 'contracts_available', label: 'Qty' },
-  { key: 'breakeven', label: 'Breakeven' },
   { key: 'wheel_breakeven', label: 'Wheel Breakeven' },
   { key: 'last_close', label: 'Last Price' },
   { key: 'cost_basis_per_share', label: 'Avg Cost Basis' },

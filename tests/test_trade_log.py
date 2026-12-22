@@ -494,17 +494,13 @@ class TestTransactionRows(unittest.TestCase):
         self.assertEqual(wheel["cc_to_exit_status"], ccexit.STATUS_RECOMMENDED)
         self.assertEqual(detail["lot_cost"], 135.0)
         self.assertEqual(detail["strike_floor"], 132.0)
-        self.assertEqual(detail["calls"][0]["breakeven"], 131.61)
         self.assertEqual(wheel["cc_to_exit"], 135.0)
         self.assertIsNone(wheel["cc_to_exit_label"])
         self.assertEqual(wheel["cc_to_exit_card"]["headline"]["value"], "$135.00")
 
-    def test_whole_position_break_even_is_independent_of_cc_to_exit(self):
-        # Test 7: an earlier put that expired adds $500 of wheel-level premium.
-        # It lowers the whole-position break-even, but it is not these shares'
-        # own cash, so the lot's floor and break-even don't move. The wheel's
-        # liquidation breakeven does decide whether resistance is used, so the
-        # pick may change when the wheel crosses it; the floor never does.
+    def test_cc_to_exit_floor_is_the_wheel_breakeven(self):
+        # Test 7: an earlier put that expired adds $500 of wheel-level premium. It lowers
+        # the Wheel Breakeven, and the CC TO EXIT floor follows it (one breakeven everywhere).
         earlier_put = (
             tx("2026-06-01", STO, "-JXN260618P120", -1, 5.00, 500.0, row_id=1),
             tx("2026-06-18", EXPIRED, "-JXN260618P120", 1, None, 0.0, row_id=2, as_of="2026-06-18"),
@@ -512,8 +508,8 @@ class TestTransactionRows(unittest.TestCase):
         (plain,) = self._assigned_then_chain()["wheels"]
         (with_put,) = self._assigned_then_chain(extra=earlier_put)["wheels"]
         self.assertAlmostEqual(plain["break_even_price"] - with_put["break_even_price"], 5.0, places=2)
-        self.assertEqual(plain["cc_to_exit_detail"]["strike_floor"], with_put["cc_to_exit_detail"]["strike_floor"])
-        self.assertEqual(plain["cc_to_exit_detail"]["calls"][0]["breakeven"], with_put["cc_to_exit_detail"]["calls"][0]["breakeven"])
+        self.assertEqual(plain["cc_to_exit_detail"]["strike_floor"], 132.0)  # $131.61 rounded up
+        self.assertEqual(with_put["cc_to_exit_detail"]["strike_floor"], 127.0)  # $126.61 rounded up
 
     def test_cc_to_exit_does_not_change_the_break_even(self):
         # The reverse: a different chain changes the pick, never the break-even.

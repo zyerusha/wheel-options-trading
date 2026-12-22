@@ -26,8 +26,10 @@ Selection, in order:
    selling them + option cash those same shares already earned) is not positive.
 7. Each call's strike is chosen among its qualifying strikes:
    - Underwater (the price is below the WHOLE wheel's Wheel Breakeven): the
-     lowest qualifying strike. Resistance is not used. The call's own floor
-     (step 4) applies either way.
+     lowest qualifying strike at or above the Wheel Breakeven. Resistance is
+     not used. The call's own floor (step 4) applies either way. Being below
+     the Wheel Breakeven means the stock is below the market-level figure too,
+     so a strike under it is never picked.
    - Otherwise, resistance rule (when a meaningful zone sits above the price):
      the qualifying strike closest to the middle of the nearest such zone, if
      one falls inside the zone. The stock must then reach the zone before the
@@ -262,10 +264,10 @@ class CallPlan:
     reason: str
     lot_cost: float | None = None  # weighted-average cost of these 100 shares
     prior_credit: float = 0.0  # option cash these same shares already earned, in dollars
-    breakeven_per_share: float | None = None  # lot cost less that earned cash, per share
     floor: float | None = None  # breakeven rounded up to $0.50: the lowest strike allowed
-    # The stock is below the WHEEL's closing-today breakeven: resistance is then not
-    # used and the lowest qualifying strike wins. The floor itself stays this lot's.
+    # The stock is below the WHOLE wheel's Wheel Breakeven: resistance is then not
+    # used and the lowest qualifying strike at or above that breakeven wins. The
+    # floor itself stays this lot's.
     underwater: bool = False
     market_data_missing: bool = False
     candidates: tuple[CandidateCall, ...] = ()
@@ -392,7 +394,7 @@ def _evaluate(
 
     reason = None
     if quote.strike < floor - _EPS:
-        reason = f"below the ${floor:.2f} breakeven"
+        reason = f"below the ${floor:.2f} Wheel Breakeven"
     elif mid is None:
         reason = "no bid/ask quote"
     elif projected <= 0:
@@ -410,7 +412,7 @@ def _no_candidate_reason(candidates: Sequence[CandidateCall], floor: float) -> s
         return "The option chain lists no call strikes."
     eligible = [c for c in candidates if c.strike >= floor - _EPS]
     if not eligible:
-        return f"Every listed call strike is below the ${floor:.2f} breakeven."
+        return f"Every listed call strike is below the ${floor:.2f} Wheel Breakeven."
     counts: dict[str, int] = {}
     for candidate in eligible:
         # Group the per-strike dollar figure out of "would lose $x if assigned".
@@ -418,7 +420,7 @@ def _no_candidate_reason(candidates: Sequence[CandidateCall], floor: float) -> s
         key = "would lose money if assigned" if why.startswith("would lose") else why
         counts[key] = counts.get(key, 0) + 1
     detail = "; ".join(f"{n} {why}" for why, n in sorted(counts.items(), key=lambda item: (-item[1], item[0])))
-    return f"No call at or above the ${floor:.2f} breakeven passes every check ({detail})."
+    return f"No call at or above the ${floor:.2f} Wheel Breakeven passes every check ({detail})."
 
 
 def _strike_vs_zone(strike: float, zone: pricezones.PriceZone) -> tuple[str, float]:
@@ -544,7 +546,7 @@ def strike_guidance(context: ResistanceContext | None, strike: float) -> StrikeG
         return StrikeGuidance(strike, position, label, title, text)
 
     if zone is None:
-        return make(GUIDE_NONE, "Decide using delta, profitability and the breakeven.")
+        return make(GUIDE_NONE, "Decide using delta, profitability and the Wheel Breakeven.")
     relationship, distance = _strike_vs_zone(strike, zone)
     if relationship == BELOW_ZONE:
         return make(GUIDE_BELOW, "Caps your upside before the stock reaches resistance.")
@@ -579,9 +581,10 @@ def _plan_call(
     risk_free_rate: float,
     fees: FeeModel,
     resistance: pricezones.ZoneAnalysis | None,
-    wheel_underwater: bool,
+    wheel_breakeven: float | None,
 ) -> CallPlan:
-    """One call's floor, checks and strike, from its own 100 FIFO shares."""
+    """One call's checks and strike, from its own 100 FIFO shares. The floor is the
+    whole wheel's Wheel Breakeven, the one breakeven every surface shows."""
     if any(block.cost_per_share is None for block in blocks):
         return CallPlan(
             number,
@@ -592,16 +595,19 @@ def _plan_call(
     shares = sum(block.shares for block in blocks)
     lot_cost = sum(block.shares * block.cost_per_share for block in blocks) / shares
     prior_credit = sum(block.shares * block.prior_credit_per_share for block in blocks)
-    # What these shares have earned back per share is part of their breakeven,
-    # the same netting the Breakeven column uses for this lot.
-    breakeven = lot_cost - prior_credit / shares
-    floor = round_up_to_half_dollar(breakeven)
-    underwater = wheel_underwater
+    if wheel_breakeven is None:
+        return CallPlan(
+            number,
+            STATUS_NO_QUALIFYING,
+            "The Wheel Breakeven isn't known, so no strike floor can be set.",
+            market_data_missing=True,
+        )
+    floor = round_up_to_half_dollar(wheel_breakeven)
+    underwater = price_below_breakeven(current_price, wheel_breakeven)
     known = {
         "number": number,
         "lot_cost": lot_cost,
         "prior_credit": prior_credit,
-        "breakeven_per_share": breakeven,
         "floor": floor,
         "underwater": underwater,
     }
@@ -732,7 +738,7 @@ def calculate_cc_to_exit(
             risk_free_rate=risk_free_rate,
             fees=fees,
             resistance=resistance,
-            wheel_underwater=price_below_breakeven(current_price, position_breakeven),
+            wheel_breakeven=position_breakeven,
         )
         for number, blocks in enumerate(call_blocks, start=1)
     )
@@ -758,8 +764,8 @@ def _choose_pick(
     underwater: bool = False,
 ) -> tuple[CandidateCall, str, pricezones.PriceZone | None, str | None]:
     """(pick, rule, zone, fallback reason). Underwater, the pick is the lowest
-    qualifying strike, the one nearest breakeven from above; resistance isn't
-    used then. Otherwise the resistance rule uses the nearest meaningful zone
+    qualifying strike (already limited to strikes at or above the stock price);
+    resistance isn't used then. Otherwise the resistance rule uses the nearest meaningful zone
     above the price; if no qualifying strike sits inside it, the delta rule
     decides and the reason says why."""
     if underwater:
@@ -788,7 +794,7 @@ def _delta_pick(qualifying: Sequence[CandidateCall]) -> CandidateCall:
 
 def _pick_summary(pick_rule: str) -> str:
     if pick_rule == PICK_BY_BREAKEVEN:
-        return "Lowest qualifying strike at or above breakeven."
+        return "Lowest qualifying strike at or above the Wheel Breakeven."
     if pick_rule == PICK_BY_RESISTANCE:
         return "Qualifying strike closest to the middle of the resistance zone."
     return "Qualifying strike closest to the target delta."
@@ -825,9 +831,9 @@ def _contracts_text() -> str:
 
 def _why(call: CallPlan) -> list[str]:
     pick = call.pick
-    lines = [f"{_money(pick.strike)} is at or above the {_money(call.floor)} breakeven."]
+    lines = [f"{_money(pick.strike)} is at or above the {_money(call.floor)} Wheel Breakeven."]
     if call.pick_rule == PICK_BY_BREAKEVEN:
-        lines.append(f"{_money(pick.strike)} is the lowest qualifying strike at or above your breakeven.")
+        lines.append(f"{_money(pick.strike)} is the lowest qualifying strike at or above the Wheel Breakeven.")
     elif call.pick_rule == PICK_BY_RESISTANCE:
         zone = call.resistance_zone
         lines.append(
@@ -868,7 +874,7 @@ def candidate_guidance(call: CallPlan, candidate: CandidateCall) -> StrikeGuidan
 
 def _not_picked_reason(call: CallPlan) -> str:
     if call.pick_rule == PICK_BY_BREAKEVEN:
-        return "Above the lowest strike at or above breakeven"
+        return "Above the lowest strike at or above the Wheel Breakeven"
     if call.pick_rule == PICK_BY_RESISTANCE:
         return "Further from the middle of the resistance zone"
     return f"Delta further from the {CC_EXIT_TARGET_DELTA:.2f} target"
@@ -984,23 +990,15 @@ def _pnl_section(result: CcExit, call: CallPlan | None) -> dict | None:
 
 def _calculation_section(result: CcExit, call: CallPlan | None) -> dict | None:
     rows: list[tuple[str, str]] = []
-    if call is not None and call.breakeven_per_share is not None:
-        rows.append(
-            (
-                "Assignment breakeven (covered shares)",
-                f"{_money(call.lot_cost)} cost - {_money(call.lot_cost - call.breakeven_per_share)} "
-                f"earlier premium a share = {_money(call.breakeven_per_share)}",
-            )
-        )
     if result.position_breakeven is not None:
         rows.append(
             (
-                "Position breakeven (all shares)",
+                "Wheel Breakeven",
                 f"{_money(result.position_breakeven)}. If the stock is below it, resistance is not used for the strike.",
             )
         )
     if call is not None and call.floor is not None:
-        rows.append(("Strike floor", f"Breakeven, rounded up to {_money(call.floor)}"))
+        rows.append(("Strike floor", f"Wheel Breakeven, rounded up to {_money(call.floor)}"))
     if result.expiry is not None and result.days_to_expiry is not None:
         low_dte, high_dte = CC_EXIT_DTE_WINDOW
         rule = (
@@ -1030,7 +1028,7 @@ def _calculation_section(result: CcExit, call: CallPlan | None) -> dict | None:
 
 def _strike_rule_text(call: CallPlan) -> str:
     if call.pick_rule == PICK_BY_BREAKEVEN:
-        return "lowest qualifying strike at or above breakeven"
+        return "lowest qualifying strike at or above the Wheel Breakeven"
     if call.pick_rule == PICK_BY_RESISTANCE:
         zone = call.resistance_zone
         return f"closest to the middle of the {tc.price_range(zone.low, zone.high)} resistance zone"
@@ -1045,8 +1043,8 @@ def _zone_text(zone: pricezones.PriceZone | None) -> str:
 
 
 def _floor_item(call: CallPlan) -> dict:
-    """The headline floor: this call's breakeven, rounded up to the next $0.50."""
-    return tc.item("Breakeven strike", _money(call.floor), "Breakeven of these shares, rounded up")
+    """The headline floor: the Wheel Breakeven, rounded up to the next $0.50."""
+    return tc.item("Breakeven strike", _money(call.floor), "Wheel Breakeven, rounded up to $0.50")
 
 
 def _resistance_block(context: ResistanceContext | None) -> dict | None:
@@ -1146,7 +1144,7 @@ def tooltip_card(result: CcExit, ticker: str | None = None) -> dict | None:
     if primary.pick_rule == PICK_BY_RESISTANCE:
         headline_note = "Qualifying strike closest to the resistance zone middle"
     elif primary.pick_rule == PICK_BY_BREAKEVEN:
-        headline_note = "Lowest qualifying strike at or above breakeven"
+        headline_note = "Lowest qualifying strike at or above the Wheel Breakeven"
     else:
         headline_note = f"Qualifying strike closest to {CC_EXIT_TARGET_DELTA:.2f} delta"
     return tc.card(
@@ -1176,7 +1174,7 @@ def tooltip_card(result: CcExit, ticker: str | None = None) -> dict | None:
             "title": "If assigned",
             "text": (
                 f"The {_shares(CALL_SHARES)} shares of call {primary.number} are sold at {_money(pick.strike)}. The "
-                f"{_money(primary.floor)} breakeven is a floor on the strike, not advice that selling there is the best move."
+                f"{_money(primary.floor)} Wheel Breakeven is a floor on the strike, not advice that selling there is the best move."
             ),
             "stats": [
                 tc.item("Shares held", _shares(result.shares_held)),

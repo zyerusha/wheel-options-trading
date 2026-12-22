@@ -1390,7 +1390,6 @@ def _cc_call_payload(call: ccexit.CallPlan) -> dict[str, Any]:
         "status": call.status,
         "reason": call.reason,
         "lot_cost": _money(call.lot_cost),
-        "breakeven": _money(call.breakeven_per_share),
         "strike_floor": _money(call.floor),
         "strike": _money(call.strike),
         "delta": round(pick.delta, 4) if pick and pick.delta is not None else None,
@@ -5715,7 +5714,6 @@ class Dashboard:
                         -(int(uncovered_shares // OPTION_MULTIPLIER)) if meets_threshold else None
                     ),
                     "cost_basis_per_share": cost_basis,
-                    "breakeven": wheel.get("break_even_per_share"),
                     "wheel_breakeven": wheel.get("wheel_breakeven_price"),
                     "last_close": last_close,
                     **_cc_exit_fields(wheel),
