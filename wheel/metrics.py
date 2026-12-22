@@ -66,14 +66,14 @@ early, and both annualize by scaling to ``DAYS_PER_YEAR / days_active``.
 different denominator. Total Position ROI adds ``stock_realized_pl``,
 ``stock_unrealized_pl`` (shares still held, marked to the latest fetched price --
 see :mod:`wheel.marketdata`) and ``dividends_received`` (see
-:func:`dividends_by_cycle`) on top -- everything except an open long option's
-unrealized P/L, which stays ``None`` (``long_leg_unrealized_pl``): Total Position
-ROI never reaches for the options-quote feed ``option_open_pl`` uses (see below)
-to keep this figure's denominator-matched pair stable and comparison-friendly.
+:func:`dividends_by_cycle`) and ``option_open_pl`` (every open option, short and
+long, at its current mark) on top. That numerator is :func:`total_position_pl`,
+the same money ``mark_to_market_pl`` counts, so the two can never disagree about
+whether a position is ahead.
 
 **Profit Per Day (PPD)** -- the dashboard's headline figure, in dollars rather
 than a percentage: ``PPD = (Realized premium collected - Closeout cost) / Days``,
-i.e. ``option_realized_pl / days`` (``days_active`` per cycle, ``days_span`` for
+i.e. ``option_realized_pl / days`` (``days_active`` per cycle, ``open_days`` for
 the portfolio, ``span`` per ticker in :func:`ticker_summary`). The numerator is
 the same ``option_realized_pl`` the Wheel ROC figures use -- CSP and covered-call
 premium plus hedge legs, deliberately never stock P/L, so that an assignment's
@@ -87,10 +87,10 @@ different size without first normalizing by collateral the way every ROI/ROC
 figure above must. At the portfolio level it sums every cycle's own
 ``option_realized_pl`` (including a still-ACTIVE cycle's already-realized
 legs -- rolls and expired/bought-back short legs, not just fully-closed
-cycles) over the period's total calendar days, never the sum of each
-position's own days held. Both ``days_active`` and ``days_span`` are already
-floored at 1 (never 0), so PPD is always defined at the cycle and portfolio
-level. The one exception is :func:`ticker_summary`, which reports ``None`` for
+cycles) over the portfolio's wheel-open days (``open_days``), never the sum of
+each position's own days held. ``days_active`` and ``open_days`` count the
+days a wheel was open, so a wheel that ran is never 0 days. PPD is therefore
+always defined at the cycle and portfolio level whenever a wheel ran. The one exception is :func:`ticker_summary`, which reports ``None`` for
 a ticker that never sold a put or call (a plain buy-and-hold of shares) -- it
 has no wheel premium to spread over any number of days -- alongside the same
 ``None`` it gives that ticker's Wheel ROC and Net Option Yield.
@@ -100,13 +100,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+from collections.abc import Set
 from typing import Any, Iterable, Sequence
 
-from wheel.cashflow import dividend_transactions
+from wheel.cashflow import dividend_transactions, ticker_charge_transactions
 from wheel.engine import (
     ACTIVE,
     COVERED_CALL,
     CSP,
+    FROM_PRE_HISTORY,
     FROM_PUT_ASSIGNMENT,
     LONG,
     SHORT,
@@ -340,14 +342,32 @@ class LotOptionCredit:
     untracked: float
 
 
-def _leg_net_cash(leg: OptionLeg, through: date | None = None) -> float:
+# A fill on a leg: ``(leg_id, None)`` is its opening fill, ``(leg_id, i)``
+# its ``closes[i]``. The Trade Log tags each option row with one, so a
+# per-row figure can stop at that row instead of at the end of its day.
+FillKey = tuple[str, int | None]
+
+
+def _fill_counted(leg: OptionLeg, close_index: int | None, through: date | None, exclude: Set[FillKey]) -> bool:
+    if (leg.leg_id, close_index) in exclude:
+        return False
+    if through is None:
+        return True
+    day = leg.open_date if close_index is None else leg.closes[close_index].date
+    return day <= through
+
+
+def _leg_net_cash(leg: OptionLeg, through: date | None = None, exclude: Set[FillKey] = frozenset()) -> float:
     """The leg's net cash, counting only fills on or before ``through``
-    (every fill when ``None``). Every cash figure on a leg is the broker's
-    own Amount, already net of commission and fees (see wheel/parser.py), so
-    no fee term is added."""
-    if through is not None and leg.open_date > through:
+    (every fill when ``None``) and not in ``exclude``. Every cash figure on
+    a leg is the broker's own Amount, already net of commission and fees
+    (see wheel/parser.py), so no fee term is added. A close whose open isn't
+    counted can't be counted either (it closes a position not yet opened)."""
+    if not _fill_counted(leg, None, through, exclude):
         return 0.0
-    return leg.open_cash + sum(close.cash for close in leg.closes if through is None or close.date <= through)
+    return leg.open_cash + sum(
+        close.cash for index, close in enumerate(leg.closes) if _fill_counted(leg, index, through, exclude)
+    )
 
 
 def _legs_by_roll_chain(cycle: Cycle) -> list[list[OptionLeg]]:
@@ -374,6 +394,27 @@ def _lot_shares_on(lot: ShareLot, day: date, assignment_dates: set[date]) -> flo
     return max(lot.shares - sold_before, 0.0)
 
 
+def spread_assigned_lot_ids(cycle: Cycle) -> frozenset[str]:
+    """The lots a put created by assignment while it was one leg of a credit
+    spread. Their realized stock P/L is the spread's loss on the shares it
+    left behind, so ``pnlhistory`` adds it to the spread's own option P/L.
+    Only shares from a spread's put assignment; any other share stays on the
+    stock line."""
+    book_of = leg_book(cycle)
+    lot_ids: set[str] = set()
+    for chain in _legs_by_roll_chain(cycle):
+        assignments = {
+            (close.date, leg.strike)
+            for leg in chain
+            if leg.side == SHORT and leg.right == "P" and book_of[leg.leg_id] == SPREAD_BOOK
+            for close in leg.closes
+            if close.action == ASSIGNED
+        }
+        if assignments:
+            lot_ids.update(lot.lot_id for lot in _lots_from_put_assignments(cycle, assignments))
+    return frozenset(lot_ids)
+
+
 def _lots_from_put_assignments(cycle: Cycle, assignments: set[tuple[date, float]]) -> list[ShareLot]:
     """The lots a chain's put assignments created: acquired on the assignment
     day at that put's strike (an assigned put buys at its strike, whether the
@@ -394,7 +435,11 @@ def _lots_from_put_assignments(cycle: Cycle, assignments: set[tuple[date, float]
 
 
 def lot_option_credit(
-    cycle: Cycle, *, untracked_shares: float = 0.0, through: date | None = None
+    cycle: Cycle,
+    *,
+    untracked_shares: float = 0.0,
+    through: date | None = None,
+    exclude_fills: Set[FillKey] = frozenset(),
 ) -> LotOptionCredit:
     """Lot-level option cash: only what each lot's own shares earned, never
     the whole wheel's history poured onto whichever lot happens to be held.
@@ -414,6 +459,9 @@ def lot_option_credit(
 
     ``through``: the credit as it stood at the end of that day (only fills
     and assignments on or before it), for the Trade Log's per-row history.
+    ``exclude_fills``: fills dated on or before ``through`` to leave out
+    anyway -- the ones later in the same day than the ledger row being
+    figured, so that row's credit stops at the row, not the day's end.
     """
     assignment_dates = _assignment_lot_dates(cycle)
     by_lot = {lot.lot_id: 0.0 for lot in cycle.share_lots}
@@ -424,8 +472,8 @@ def lot_option_credit(
             (close.date, leg.strike)
             for leg in chain
             if leg.side == SHORT and leg.right == "P"
-            for close in leg.closes
-            if close.action == ASSIGNED and (through is None or close.date <= through)
+            for index, close in enumerate(leg.closes)
+            if close.action == ASSIGNED and _fill_counted(leg, index, through, exclude_fills)
         }
         if not assignments:
             continue
@@ -433,18 +481,18 @@ def lot_option_credit(
         assigned_shares = sum(lot.shares for lot in lots)
         if assigned_shares <= 0:
             continue
-        per_share = sum(_leg_net_cash(leg, through) for leg in chain) / assigned_shares
+        per_share = sum(_leg_net_cash(leg, through, exclude_fills) for leg in chain) / assigned_shares
         for lot in lots:
             by_lot[lot.lot_id] += per_share
 
     for leg in cycle.legs:
-        if leg.side != SHORT or leg.right != "C" or (through is not None and leg.open_date > through):
+        if leg.side != SHORT or leg.right != "C" or not _fill_counted(leg, None, through, exclude_fills):
             continue
         held = {lot.lot_id: _lot_shares_on(lot, leg.open_date, assignment_dates) for lot in cycle.share_lots}
         total_held = sum(held.values()) + untracked_shares
         if total_held <= 1e-9:
             continue
-        per_share = _leg_net_cash(leg, through) / total_held
+        per_share = _leg_net_cash(leg, through, exclude_fills) / total_held
         for lot_id, shares in held.items():
             if shares > 1e-9:
                 by_lot[lot_id] += per_share
@@ -488,32 +536,191 @@ def net_adjusted_cost_basis(
 # --------------------------------------------------------------------------
 
 
-def dividends_by_cycle(cycles: Sequence[Cycle], transactions: Sequence[Transaction]) -> dict[str, float]:
-    """Attribute every dividend transaction to the one cycle that was open
-    when it posted, keyed by ``cycle_id`` -- feeds Total Position ROI's
-    ``dividends`` argument.
+# Which wheel a payment can belong to: the one open on the payment date, or
+# one that sold its last shares at most this many days before it (typical
+# payment lags are 2-4 weeks). Agreed with the user; don't change without asking.
+DIVIDEND_PAYMENT_LAG_DAYS = 45
+# The latest ex-date at most this many days before a payment is the one it
+# pays. Longer windows latch onto an older ex-date when Yahoo's history is
+# missing the right one (PBR's Feb and Mar 2025 payments matched a Dec 27
+# ex-date); with no ex-date this close, the payment is not split.
+DIVIDEND_EX_DATE_LOOKBACK_DAYS = 45
+# Yahoo rounds the amount per share (NRO: $0.031 for a $0.0312 dividend), so
+# a wheel holding within this fraction of the shares a payment implies is
+# taken to have held all of them, not to share the payment with a few
+# phantom outside shares.
+DIVIDEND_SHARE_MATCH_TOLERANCE = 0.03
 
-    A dividend row carries the underlying's own ticker (never an option
-    symbol), so it is first grouped by ``underlying``, then matched against
-    that ticker's cycles by ``[start_date, end_date or still-open]``. On the
-    rare day one cycle closes and another for the same ticker opens, the
-    earlier (closing) cycle claims it: cycles are walked in their existing,
-    chronological order and the first whole window that contains the date
-    wins, and a later cycle for the same ticker can never start before the
-    earlier one's own end_date.
+SPLIT_BY_EX_DATE = "ex_date"
+WHOLE_BY_PAYMENT_DATE = "payment_date"
+
+
+@dataclass(frozen=True)
+class DividendAllocation:
+    """One dividend or ticker-charge row's part that belongs to one wheel.
+
+    ``amount`` is the wheel's part of ``row.amount``. With ``method``
+    ``SPLIT_BY_EX_DATE`` it is the row's amount times the wheel's share of the
+    shares the payment was made on (``wheel_shares`` held at the close before
+    ``ex_date`` over ``paid_shares`` = the day's payment / ``per_share``);
+    the rest was paid on shares outside the wheel and belongs to no wheel.
+    With ``WHOLE_BY_PAYMENT_DATE`` (no ex-date for the payment) the whole row
+    goes to the wheel, and the ex-date fields are ``None``."""
+
+    row: Transaction
+    amount: float
+    method: str
+    ex_date: date | None = None
+    per_share: float | None = None
+    wheel_shares: float | None = None
+    paid_shares: float | None = None
+
+
+def _shares_held_at_close(cycle: Cycle, day: date, untracked_shares: float = 0.0) -> float:
+    """The wheel's shares at the close of ``day``: lots it bought or was
+    assigned by then and hadn't sold, plus shares held from before the
+    transaction history until the day they were sold (the engine only creates
+    their PRE_HISTORY lot on that day, but they were held all along), plus an
+    open wheel's ``untracked_shares`` (still held, beyond what the history
+    traces, so also held all along)."""
+    held = sum(
+        lot.shares - sum(d["shares"] for d in lot.disposals if d["date"] <= day)
+        for lot in cycle.share_lots
+        if lot.source == FROM_PRE_HISTORY or lot.acquired <= day
+    )
+    if cycle.end_date is None:
+        held += untracked_shares
+    return held
+
+
+def dividend_allocations_by_cycle(
+    cycles: Sequence[Cycle],
+    transactions: Sequence[Transaction],
+    dividend_history: dict[str, Sequence[Any]] | None = None,
+    untracked_shares: dict[str, float] | None = None,
+) -> dict[str, list[DividendAllocation]]:
+    """Every dividend row and ticker charge (ADR depositary fee, foreign tax
+    withheld; ``cashflow.ticker_charge_transactions``) split onto the wheel it
+    belongs to, keyed by ``cycle_id``. The single source for which wheel a
+    dividend counts toward: :func:`dividends_by_cycle` sums it and the Trade
+    Log lists its rows.
+
+    Which wheel: by payment date (:func:`_dividend_owner`), the wheel open
+    that day, else the latest wheel that held shares and closed at most
+    ``DIVIDEND_PAYMENT_LAG_DAYS`` earlier. No such wheel: the payment was on
+    shares held outside every wheel and reaches none (it stays in the
+    account's cash flow).
+
+    How much: ``dividend_history`` is ``{TICKER: [marketdata.DividendEvent]}``
+    (ex-date, cash per share). When the payment has an ex-date at most
+    ``DIVIDEND_EX_DATE_LOOKBACK_DAYS`` before it, the wheel gets
+    ``wheel shares / shares paid on`` of it: its shares at the close before
+    the ex-date (:func:`_shares_held_at_close`; pre-history shares and an
+    open wheel's ``untracked_shares`` ``{cycle_id: shares}`` included) over
+    the day's payment / cash per share, all of it within
+    ``DIVIDEND_SHARE_MATCH_TOLERANCE``, nothing if it held no shares then.
+    Charges posted the same day on the same ticker are split the same way.
+    With no such ex-date (no history, or a gap in it) the payment goes whole.
     """
     by_underlying: dict[str, list[Cycle]] = {}
     for cycle in cycles:
         by_underlying.setdefault(cycle.underlying, []).append(cycle)
 
-    result: dict[str, float] = {}
-    for dividend in dividend_transactions(transactions):
-        for cycle in by_underlying.get(dividend.underlying, []):
-            end = cycle.end_date
-            if cycle.start_date <= dividend.event_date and (end is None or dividend.event_date <= end):
-                result[cycle.cycle_id] = result.get(cycle.cycle_id, 0.0) + dividend.amount
-                break
+    result: dict[str, list[DividendAllocation]] = {}
+
+    def _add(cycle: Cycle, allocation: DividendAllocation) -> None:
+        result.setdefault(cycle.cycle_id, []).append(allocation)
+
+    payments: dict[tuple[str, date], list[Transaction]] = {}
+    for row in dividend_transactions(transactions):
+        payments.setdefault((row.underlying, row.event_date), []).append(row)
+    charges: dict[tuple[str, date], list[Transaction]] = {}
+    for row in ticker_charge_transactions(transactions):
+        charges.setdefault((row.underlying, row.event_date), []).append(row)
+
+    for key in sorted({*payments, *charges}, key=lambda k: (k[1], k[0])):
+        ticker, paid = key
+        owner = _dividend_owner(by_underlying.get(ticker, []), paid)
+        if owner is None:
+            continue  # paid on shares held outside every wheel
+        rows = payments.get(key, [])
+        day_charges = charges.get(key, [])
+        total = sum(row.amount for row in rows)
+        event = None
+        if rows and total > 0 and dividend_history is not None:
+            earliest = paid - timedelta(days=DIVIDEND_EX_DATE_LOOKBACK_DAYS)
+            candidates = [e for e in dividend_history.get(ticker) or () if earliest <= e.ex_date <= paid]
+            event = max(candidates, key=lambda e: e.ex_date) if candidates else None
+
+        if event is None:
+            for row in [*rows, *day_charges]:
+                _add(owner, DividendAllocation(row=row, amount=row.amount, method=WHOLE_BY_PAYMENT_DATE))
+            continue
+
+        record_day = event.ex_date - timedelta(days=1)
+        paid_shares = total / event.per_share
+        wheel_shares = _shares_held_at_close(owner, record_day, (untracked_shares or {}).get(owner.cycle_id, 0.0))
+        if wheel_shares <= 1e-9:
+            continue  # the wheel held none of the shares this was paid on
+        fraction = (
+            1.0
+            if wheel_shares >= paid_shares * (1 - DIVIDEND_SHARE_MATCH_TOLERANCE)
+            else wheel_shares / paid_shares
+        )
+        for row in [*rows, *day_charges]:
+            _add(
+                owner,
+                DividendAllocation(
+                    row=row,
+                    amount=round(row.amount * fraction, 2),
+                    method=SPLIT_BY_EX_DATE,
+                    ex_date=event.ex_date,
+                    per_share=event.per_share,
+                    wheel_shares=wheel_shares,
+                    paid_shares=paid_shares,
+                ),
+            )
     return result
+
+
+def _dividend_owner(cycles: Sequence[Cycle], paid: date) -> Cycle | None:
+    """The fallback owner by payment date: the cycle open that day (the
+    earlier one on a close-and-reopen day), else the latest cycle that held
+    shares and closed at most ``DIVIDEND_PAYMENT_LAG_DAYS`` earlier, if no
+    later cycle on the ticker had started."""
+    for cycle in cycles:
+        end = cycle.end_date
+        if cycle.start_date <= paid and (end is None or paid <= end):
+            return cycle
+    started = [cycle for cycle in cycles if cycle.start_date <= paid]
+    if not started:
+        return None
+    latest = max(started, key=lambda cycle: cycle.start_date)
+    if (
+        latest.end_date is not None
+        and latest.share_lots
+        and (paid - latest.end_date).days <= DIVIDEND_PAYMENT_LAG_DAYS
+    ):
+        return latest
+    return None
+
+
+def dividends_by_cycle(
+    cycles: Sequence[Cycle],
+    transactions: Sequence[Transaction],
+    dividend_history: dict[str, Sequence[Any]] | None = None,
+    untracked_shares: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """``{cycle_id: net dividend income}``: each wheel's part of its
+    dividends less its part of the ticker charges, from
+    :func:`dividend_allocations_by_cycle`. Feeds every wheel's ``dividends``
+    (mark-to-market P&L, break-evens, Total Position ROI)."""
+    return {
+        cycle_id: round(sum(allocation.amount for allocation in allocations), 2)
+        for cycle_id, allocations in dividend_allocations_by_cycle(
+            cycles, transactions, dividend_history, untracked_shares
+        ).items()
+    }
 
 
 # --------------------------------------------------------------------------
@@ -534,8 +741,15 @@ class CycleMetrics:
     premium_received: float = 0.0  # credits taken in on short opens
     premium_paid: float = 0.0  # debits paid to close shorts (negative)
     option_realized_pl: float = 0.0  # = wheel_core_realized_pl + hedge_realized_pl
-    wheel_core_realized_pl: float = 0.0  # CSP + covered-call legs only
-    hedge_realized_pl: float = 0.0  # protective puts + credit-spread legs (LONG_PUT/LONG_CALL)
+    wheel_core_realized_pl: float = 0.0  # the "wheel" book: unpaired CSP + covered-call legs
+    hedge_realized_pl: float = 0.0  # the "hedge" book: long legs not paired into a spread
+    spread_realized_pl: float = 0.0  # the "spread" book: every leg paired into a Spread
+    # Realized stock P/L on the shares a spread's put assignment left behind
+    # (spread_assigned_lot_ids). Already inside stock_realized_pl; reported
+    # next to the spread book so the Performance card can show both together.
+    spread_assigned_stock_realized_pl: float = 0.0
+    # Per-book cash and P&L ({book: {field: $}}, see option_books()).
+    option_books: dict = field(default_factory=dict)
     option_open_premium: float = 0.0  # credit held on still-open legs
     # The short-leg part of option_open_premium only (open CSPs / covered
     # calls / short hedge legs): premium sold but not yet realized. A long
@@ -576,15 +790,9 @@ class CycleMetrics:
     # time-weighted average roi_on_avg_wheel_pct/annualized_wheel_roc_pct use.
     dividends_received: float = 0.0
     stock_unrealized_pl: float | None = None  # None: no shares held, or no price available
-    # Mark-to-market for an *open* long put/call, for Total Position ROI
-    # specifically, is out of scope -- see the module docstring. Always None;
-    # present so a caller can display "not available" rather than inferring
-    # absence. option_open_pl below *is* marked to market when a quote is on
-    # hand, and covers long legs too -- it just isn't broken out per-side.
-    long_leg_unrealized_pl: None = None
     net_option_yield_pct: float | None = None  # option_realized_pl / initial_collateral
     annualized_net_option_yield_pct: float | None = None
-    total_position_roi_pct: float | None = None  # everything (incl. unrealized stock, dividends) / initial_collateral
+    total_position_roi_pct: float | None = None  # total_position_pl() / initial_collateral
     annualized_total_position_roi_pct: float | None = None
 
     legs_total: int = 0
@@ -633,6 +841,78 @@ class CycleMetrics:
         loss in win_rate_pct -- the two numbers answer different questions.
         """
         return 100.0 * self.rolled_legs / self.rollable_legs if self.rollable_legs else None
+
+
+# ---- option books: wheel / spread / hedge ----
+#
+# Every option leg belongs to exactly one book, so the three always add up to
+# the cycle's option totals and no premium is counted twice:
+#   spread: the leg is paired into a credit/debit Spread (either side);
+#   wheel:  an unpaired cash-secured put or covered call (WHEEL_STRATEGIES);
+#   hedge:  anything else -- long puts/calls bought on their own.
+WHEEL_BOOK = "wheel"
+SPREAD_BOOK = "spread"
+HEDGE_BOOK = "hedge"
+OPTION_BOOK_NAMES = (WHEEL_BOOK, SPREAD_BOOK, HEDGE_BOOK)
+# Signed cash, + into the account / - out of it, commissions and fees included
+# unless the name says otherwise.
+OPTION_BOOK_FIELDS = (
+    "premium_sold",  # credit on every sell-to-open, after its own fees
+    "premium_sold_before_fees",  # the same credit before commission + fees
+    "bought_back",  # cash on every close of a short leg (negative = paid)
+    "longs_bought",  # cash paid to buy-to-open (negative)
+    "longs_sold",  # cash from closing long legs
+    "fees",  # commission + fees on this book's opens and closes
+    "realized_pl",  # P&L on closed contracts (OptionLeg.realized_pl)
+    "open_premium",  # cash still riding on open contracts
+    "open_pl",  # open contracts marked to market (open_premium when unpriced)
+)
+
+
+def leg_book(cycle: Cycle) -> dict[str, str]:
+    """``{leg_id: book}`` for every leg of ``cycle`` (see the block comment)."""
+    paired = {leg_id for spread in cycle.spreads for leg_id in (spread.short_leg_id, spread.long_leg_id)}
+    return {
+        leg.leg_id: SPREAD_BOOK if leg.leg_id in paired else WHEEL_BOOK if leg.strategy in WHEEL_STRATEGIES else HEDGE_BOOK
+        for leg in cycle.legs
+    }
+
+
+def option_books(cycle: Cycle, option_mark_prices: dict[str, float] | None = None) -> dict[str, dict[str, float]]:
+    """Per-book option cash and P&L for one cycle. ``open_pl`` marks each open
+    leg exactly as ``option_open_pl`` does (its price when one is given, its
+    open premium otherwise), so the books' open_pl sums to it."""
+    books = {name: dict.fromkeys(OPTION_BOOK_FIELDS, 0.0) for name in OPTION_BOOK_NAMES}
+    marks = option_mark_prices or {}
+    book_of = leg_book(cycle)
+    for leg in cycle.legs:
+        book = books[book_of[leg.leg_id]]
+        close_cash = sum(close.cash for close in leg.closes)
+        if leg.side == SHORT:
+            book["premium_sold"] += leg.open_cash
+            book["premium_sold_before_fees"] += leg.open_cash + leg.open_fees
+            book["bought_back"] += close_cash
+        else:
+            book["longs_bought"] += leg.open_cash
+            book["longs_sold"] += close_cash
+        book["fees"] += leg.total_fees
+        book["realized_pl"] += leg.realized_pl
+        if leg.is_open:
+            book["open_premium"] += leg.open_premium
+            book["open_pl"] += (
+                leg.unrealized_pl(marks[leg.occ_symbol]) if leg.occ_symbol in marks else leg.open_premium
+            )
+    return books
+
+
+def add_option_books(total: dict, part: dict) -> dict:
+    """Field-by-field sum of two ``option_books`` results (either may be {})."""
+    return {
+        name: {
+            key: (total.get(name, {}).get(key, 0.0) + part.get(name, {}).get(key, 0.0)) for key in OPTION_BOOK_FIELDS
+        }
+        for name in OPTION_BOOK_NAMES
+    }
 
 
 def roll_chains(cycle: Cycle) -> list[dict[str, Any]]:
@@ -717,6 +997,27 @@ def roll_chains(cycle: Cycle) -> list[dict[str, Any]]:
     return chains
 
 
+def total_position_pl(
+    *,
+    option_realized_pl: float,
+    option_open_pl: float,
+    stock_realized_pl: float,
+    stock_unrealized_pl: float | None,
+    dividends_received: float,
+) -> float:
+    """Total Position ROI's numerator, for a wheel, a ticker, an account or
+    Combined: banked and open P/L on options and shares, plus dividends. The
+    same five parts as ``mark_to_market_pl``. Shares with no price add nothing.
+    """
+    return (
+        option_realized_pl
+        + option_open_pl
+        + stock_realized_pl
+        + (stock_unrealized_pl or 0.0)
+        + dividends_received
+    )
+
+
 def cycle_metrics(
     cycle: Cycle,
     through: date,
@@ -741,7 +1042,9 @@ def cycle_metrics(
     """
     points = capital_timeline(cycle, through)
     end = cycle.end_date or through
-    days_active = max((end - cycle.start_date).days, 0) or 1
+    # Calendar days the wheel was open, both the opening and closing day counted
+    # (the same convention as open_days). A same-day wheel is 1 day, never 0.
+    days_active = max((end - cycle.start_date).days + 1, 1)
 
     short_legs = [leg for leg in cycle.legs if leg.side == SHORT]
     closed_legs = [leg for leg in cycle.legs if not leg.is_open]
@@ -753,9 +1056,11 @@ def cycle_metrics(
     # Hedges (protective puts, credit-spread legs) are whatever isn't a plain
     # CSP or covered call -- see the module docstring. Summing the two halves
     # must equal summing every leg directly; nothing here filters legs out.
-    wheel_core_realized = sum(leg.realized_pl for leg in cycle.legs if leg.strategy in WHEEL_STRATEGIES)
-    hedge_realized = sum(leg.realized_pl for leg in cycle.legs if leg.strategy not in WHEEL_STRATEGIES)
-    option_realized = wheel_core_realized + hedge_realized
+    books = option_books(cycle, option_mark_prices)
+    wheel_core_realized = books[WHEEL_BOOK]["realized_pl"]
+    hedge_realized = books[HEDGE_BOOK]["realized_pl"]
+    spread_realized = books[SPREAD_BOOK]["realized_pl"]
+    option_realized = wheel_core_realized + hedge_realized + spread_realized
     open_legs = [leg for leg in cycle.legs if leg.is_open]
     option_open_premium = sum(leg.open_premium for leg in open_legs)
     option_open_short_premium = sum(leg.open_premium for leg in open_legs if leg.side == SHORT)
@@ -768,11 +1073,15 @@ def cycle_metrics(
     )
 
     stock_realized = 0.0
+    spread_assigned_stock = 0.0
+    spread_lot_ids = spread_assigned_lot_ids(cycle)
     unknown_shares = 0.0
     for lot in cycle.share_lots:
         for disposal in lot.disposals:
             if disposal["basis_known"]:
                 stock_realized += disposal["realized"]
+                if lot.lot_id in spread_lot_ids:
+                    spread_assigned_stock += disposal["realized"]
             else:
                 unknown_shares += disposal["shares"]
 
@@ -840,8 +1149,14 @@ def cycle_metrics(
         annualized_net_option_yield = None
         profit_per_day = None
 
-    total_position_pl = option_realized + stock_realized + (stock_unrealized or 0.0) + dividends
-    total_position_roi_pct = _safe_pct(total_position_pl, initial)
+    position_pl = total_position_pl(
+        option_realized_pl=option_realized,
+        option_open_pl=option_open_pl,
+        stock_realized_pl=stock_realized,
+        stock_unrealized_pl=stock_unrealized,
+        dividends_received=dividends,
+    )
+    total_position_roi_pct = _safe_pct(position_pl, initial)
     annualized_total_position_roi = (
         total_position_roi_pct * (DAYS_PER_YEAR / days_active) if total_position_roi_pct is not None else None
     )
@@ -859,13 +1174,20 @@ def cycle_metrics(
         option_realized_pl=option_realized,
         wheel_core_realized_pl=wheel_core_realized,
         hedge_realized_pl=hedge_realized,
+        spread_realized_pl=spread_realized,
+        spread_assigned_stock_realized_pl=spread_assigned_stock,
+        option_books=books,
         option_open_premium=option_open_premium,
         option_open_short_premium=option_open_short_premium,
         option_open_pl=option_open_pl,
         option_open_pl_marked=option_open_pl_marked,
         stock_realized_pl=stock_realized,
         stock_basis_unknown_shares=unknown_shares,
-        fees=sum(leg.total_fees for leg in cycle.legs),
+        # Every commission and fee this cycle paid: option fills plus share
+        # purchases and sales (stock fees are already inside lot cost and sale
+        # proceeds; counted here only so the total matches the ledger's).
+        fees=sum(leg.total_fees for leg in cycle.legs)
+        + sum(lot.fees + sum(d.get("fees", 0.0) for d in lot.disposals) for lot in cycle.share_lots),
         net_realized_pl=net_realized,
         initial_collateral=initial,
         peak_collateral=peak,
@@ -915,14 +1237,32 @@ class PortfolioMetrics:
     tickers: int = 0
     first_date: date | None = None
     last_date: date | None = None
-    days_span: int = 0
+    days_span: int = 0  # calendar days from the first cycle to `through`; display only, not a rate denominator
+    # Days on which at least one wheel cycle was open (see wheel_open_intervals).
+    # The denominator of PPD and every annualized figure: a rate earned while the
+    # wheel ran, not across idle calendar days. Intervals are ISO (first, last)
+    # pairs so the payload stays JSON-safe and the Combined view can union them.
+    open_days: int = 0
+    wheel_open_intervals: list[tuple[str, str]] = field(default_factory=list)
 
     premium_received: float = 0.0
     premium_paid: float = 0.0
     option_realized_pl: float = 0.0  # = wheel_core_realized_pl + hedge_realized_pl, every cycle
-    wheel_option_realized_pl: float = 0.0  # option_realized_pl from wheel cycles only -- the ROC/PPD numerator
-    wheel_core_realized_pl: float = 0.0  # CSP + covered-call legs only
-    hedge_realized_pl: float = 0.0  # protective puts + credit-spread legs (LONG_PUT/LONG_CALL)
+    wheel_option_realized_pl: float = 0.0  # wheel book only (unpaired CSP + covered calls) from wheel cycles -- the ROC/PPD numerator; never spread or hedge P&L
+    wheel_core_realized_pl: float = 0.0  # the "wheel" book (unpaired CSP + covered calls)
+    hedge_realized_pl: float = 0.0  # the "hedge" book (long legs not in a spread)
+    spread_realized_pl: float = 0.0  # the "spread" book (legs paired into a Spread)
+    # Realized stock P/L on shares a spread's put assignment left behind (Σ
+    # CycleMetrics.spread_assigned_stock_realized_pl). Inside stock_realized_pl.
+    spread_assigned_stock_realized_pl: float = 0.0
+    # spread_realized_pl + spread_assigned_stock_realized_pl: the spread as
+    # the user experienced it, including the shares it left them holding.
+    spread_with_shares_realized_pl: float = 0.0
+    # option_realized_pl + spread_assigned_stock_realized_pl: the Performance
+    # card's Option P/L. Wheel + spread-with-shares + hedges. Only a display
+    # figure: net_realized_pl and every other total keep the stock P/L once.
+    option_realized_with_spread_shares_pl: float = 0.0
+    option_books: dict = field(default_factory=dict)  # Σ CycleMetrics.option_books
     stock_realized_pl: float = 0.0
     net_realized_pl: float = 0.0
     open_premium: float = 0.0
@@ -941,7 +1281,7 @@ class PortfolioMetrics:
     wheel_initial_collateral: float = 0.0
     annualized_wheel_roc_pct: float | None = None  # the headline Wheel ROC: option P/L only
     roi_on_avg_wheel_pct: float | None = None
-    profit_per_day: float = 0.0  # option_realized_pl / days_span -- the dashboard's headline $/day figure
+    profit_per_day: float | None = None  # wheel option P/L / open_days -- the dashboard's headline $/day figure; None with no open wheel day
 
     # Same figures, narrowed to capital actually backing an open put or
     # covered call -- excludes shares held with no covered call currently
@@ -971,6 +1311,8 @@ class PortfolioMetrics:
     # account-wide, had a real mark to use.
     option_open_pl: float = 0.0
     option_open_pl_marked: bool = False
+    # Σ per cycle of round(option part) + round(holding part); see mark_to_market_pl.
+    mark_to_market_cents: float = 0.0
     net_option_yield_pct: float | None = None
     annualized_net_option_yield_pct: float | None = None
     total_position_roi_pct: float | None = None
@@ -1020,14 +1362,13 @@ class PortfolioMetrics:
         wheel in the account -- so "am I actually profitable" never
         requires manually reconciling Premium collected against the real
         account value by hand.
+
+        Summed from each cycle's own cent-rounded parts (option part and
+        holding part, the two figures ``_trade_log_entry`` shows per wheel),
+        so the account total equals the sum of its wheels to the cent instead
+        of drifting by a few cents of rounding.
         """
-        return (
-            self.option_realized_pl
-            + self.stock_realized_pl
-            + self.dividends_received
-            + self.stock_unrealized_pl
-            + self.option_open_pl
-        )
+        return self.mark_to_market_cents
 
 
 def portfolio_capital_series(
@@ -1090,6 +1431,46 @@ def portfolio_capital_series(
     return series
 
 
+def merge_day_intervals(spans: Iterable[tuple[date, date]]) -> list[tuple[date, date]]:
+    """Sort inclusive ``(first, last)`` day ranges and merge any that overlap or
+    touch, so each calendar day is counted once however many spans cover it."""
+    merged: list[tuple[date, date]] = []
+    for first, last in sorted(spans):
+        if merged and first <= merged[-1][1] + timedelta(days=1):
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return merged
+
+
+def open_day_count(intervals: Iterable[tuple[date, date]]) -> int:
+    """Calendar days covered by merged inclusive day ranges, both ends counted."""
+    return sum((last - first).days + 1 for first, last in intervals)
+
+
+def wheel_open_intervals(
+    cycles: Iterable[Cycle], through: date, since: date | None = None
+) -> list[tuple[date, date]]:
+    """Merged day ranges on which at least one wheel cycle was open, cut to
+    ``since`` (when given) and ``through``. A cycle that is still open runs to
+    ``through``; a closed one stops at its end date.
+
+    Denominator for PPD and the annualized figures: a wheel that ran for 119 days
+    earns its P/L over those 119 days, not over the 325 calendar days of a
+    date range that began months before the first wheel trade. A range that
+    starts after a cycle opened counts only the days inside the range.
+    """
+    spans: list[tuple[date, date]] = []
+    for cycle in cycles:
+        if not cycle.is_wheel:
+            continue
+        first = cycle.start_date if since is None else max(cycle.start_date, since)
+        last = through if cycle.end_date is None else min(cycle.end_date, through)
+        if first <= last:
+            spans.append((first, last))
+    return merge_day_intervals(spans)
+
+
 def portfolio_metrics(
     cycles: Sequence[Cycle],
     through: date,
@@ -1127,10 +1508,9 @@ def portfolio_metrics(
     series (``capital_deployed_now``/``avg_capital``/``peak_capital``) instead
     of ``through`` -- letting a caller stretch the capital snapshot to cover a
     same-day Positions refresh that has no matching transaction (see
-    ``wheel/api.py``'s ``build()``) without also inflating ``days_span``, which
-    stays anchored to ``through`` and would otherwise quietly dilute the
-    annualized Wheel ROC with trade-free days that exist only because an
-    account export happened to be downloaded that day.
+    ``wheel/api.py``'s ``build()``) without changing the day count. Open days
+    come from the wheel cycles alone, so an account export downloaded on a
+    trade-free day adds no days unless a wheel was open that day.
     """
     prices = current_prices or {}
     dividends = dividends_by_cycle or {}
@@ -1164,6 +1544,9 @@ def portfolio_metrics(
     result.first_date = min(metric.start_date for metric in per_cycle)
     result.last_date = through
     result.days_span = max((result.last_date - result.first_date).days, 1)
+    intervals = wheel_open_intervals(cycles, through, since)
+    result.open_days = open_day_count(intervals)
+    result.wheel_open_intervals = [(first.isoformat(), last.isoformat()) for first, last in intervals]
 
     # Wheel-scoped numerators for the ROC / yield / PPD ratios -- option P&L and
     # initial collateral from wheel cycles only.
@@ -1175,6 +1558,9 @@ def portfolio_metrics(
         result.option_realized_pl += metric.option_realized_pl
         result.wheel_core_realized_pl += metric.wheel_core_realized_pl
         result.hedge_realized_pl += metric.hedge_realized_pl
+        result.spread_realized_pl += metric.spread_realized_pl
+        result.spread_assigned_stock_realized_pl += metric.spread_assigned_stock_realized_pl
+        result.option_books = add_option_books(result.option_books, metric.option_books)
         result.stock_realized_pl += metric.stock_realized_pl
         result.net_realized_pl += metric.net_realized_pl
         result.open_premium += metric.option_open_premium
@@ -1188,6 +1574,12 @@ def portfolio_metrics(
         result.dividends_received += metric.dividends_received
         result.stock_unrealized_pl += metric.stock_unrealized_pl or 0.0
         result.option_open_pl += metric.option_open_pl
+        result.mark_to_market_cents = round(
+            result.mark_to_market_cents
+            + round(metric.option_realized_pl + metric.option_open_pl, 2)
+            + round(metric.stock_realized_pl + metric.dividends_received + (metric.stock_unrealized_pl or 0.0), 2),
+            2,
+        )
         if metric.is_wheel:
             result.wins += metric.wins
             result.losses += metric.losses
@@ -1196,11 +1588,15 @@ def portfolio_metrics(
             result.open_roll_credit += metric.open_roll_credit
             result.resolved_roll_wins += metric.resolved_roll_wins
             result.resolved_roll_losses += metric.resolved_roll_losses
-            wheel_option_realized_pl += metric.option_realized_pl
+            wheel_option_realized_pl += metric.wheel_core_realized_pl
             wheel_initial_collateral += metric.initial_collateral
 
     result.wheel_option_realized_pl = wheel_option_realized_pl
-    result.profit_per_day = wheel_option_realized_pl / result.days_span
+    result.spread_with_shares_realized_pl = result.spread_realized_pl + result.spread_assigned_stock_realized_pl
+    result.option_realized_with_spread_shares_pl = (
+        result.option_realized_pl + result.spread_assigned_stock_realized_pl
+    )
+    result.profit_per_day = wheel_option_realized_pl / result.open_days if result.open_days else None
     # True only when every cycle that has an open leg got a real mark for
     # all of them -- a single un-marked leg anywhere falls this back to
     # False, same "any gap taints the whole figure" rule each cycle's own
@@ -1224,22 +1620,23 @@ def portfolio_metrics(
     result.wheel_initial_collateral = wheel_initial_collateral
 
     result.roi_on_avg_wheel_pct, result.annualized_wheel_roc_pct = roi_and_annualized(
-        wheel_option_realized_pl, wheel_avg_capital, result.days_span
+        wheel_option_realized_pl, wheel_avg_capital, result.open_days
     )
     result.roi_on_avg_active_capital_pct, result.annualized_active_wheel_roc_pct = roi_and_annualized(
-        wheel_option_realized_pl, wheel_avg_active_capital, result.days_span
+        wheel_option_realized_pl, wheel_avg_active_capital, result.open_days
     )
     result.net_option_yield_pct, result.annualized_net_option_yield_pct = roi_and_annualized(
-        wheel_option_realized_pl, wheel_initial_collateral, result.days_span
+        wheel_option_realized_pl, wheel_initial_collateral, result.open_days
     )
-    total_position_pl = (
-        result.option_realized_pl
-        + result.stock_realized_pl
-        + result.stock_unrealized_pl
-        + result.dividends_received
+    position_pl = total_position_pl(
+        option_realized_pl=result.option_realized_pl,
+        option_open_pl=result.option_open_pl,
+        stock_realized_pl=result.stock_realized_pl,
+        stock_unrealized_pl=result.stock_unrealized_pl,
+        dividends_received=result.dividends_received,
     )
     result.total_position_roi_pct, result.annualized_total_position_roi_pct = roi_and_annualized(
-        total_position_pl, result.total_initial_collateral, result.days_span
+        position_pl, result.total_initial_collateral, result.open_days
     )
 
     weighted = [
@@ -1262,6 +1659,7 @@ def ticker_summary(
     since: date | None = None,
     current_prices: dict[str, float] | None = None,
     dividends_by_cycle: dict[str, float] | None = None,
+    option_mark_prices: dict[str, float] | None = None,
 ) -> list[dict]:
     """Per-underlying rollup used by the P/L and premium charts.
 
@@ -1299,6 +1697,7 @@ def ticker_summary(
                 through,
                 current_price=prices.get(underlying),
                 dividends=dividends.get(cycle.cycle_id, 0.0),
+                option_mark_prices=option_mark_prices,
             )
             for cycle in group
         ]
@@ -1310,12 +1709,19 @@ def ticker_summary(
         dividends_total = sum(metric.dividends_received for metric in metrics)
         stock_unrealized_total = sum(metric.stock_unrealized_pl or 0.0 for metric in metrics)
         stock_realized_total = sum(metric.stock_realized_pl for metric in metrics)
-        total_position_pl = option_net + stock_realized_total + stock_unrealized_total + dividends_total
+        option_open_total = sum(metric.option_open_pl for metric in metrics)
+        position_pl = total_position_pl(
+            option_realized_pl=option_net,
+            option_open_pl=option_open_total,
+            stock_realized_pl=stock_realized_total,
+            stock_unrealized_pl=stock_unrealized_total,
+            dividends_received=dividends_total,
+        )
         # Wheel-scoped twins for the ROC / yield / PPD ratios -- a lone
         # directional call on this ticker keeps its P&L in the totals above
         # but is kept out of the ratios (see Cycle.is_wheel).
         wheel_metrics = [metric for metric in metrics if metric.is_wheel]
-        wheel_option_net = sum(metric.option_realized_pl for metric in wheel_metrics)
+        wheel_option_net = sum(metric.wheel_core_realized_pl for metric in wheel_metrics)
         wheel_total_initial = sum(metric.initial_collateral for metric in wheel_metrics)
         wheel_series = portfolio_capital_series([c for c in cap_group if c.is_wheel], through, since)
         wheel_average = time_weighted_average(wheel_series)
@@ -1337,27 +1743,20 @@ def ticker_summary(
         ran_the_wheel = any(
             leg.strategy in WHEEL_STRATEGIES for cycle in cap_group for leg in cycle.legs
         )
-        if metrics:
-            span = max((through - min(metric.start_date for metric in metrics)).days, 1)
-        elif series:
-            # No P&L activity in the window at all -- span the capital series
-            # itself, so a dormant-but-funded position still annualizes sanely
-            # instead of falling back to a 1-day span.
-            span = max((through - series[0].day).days, 1)
-        else:
-            span = 1
+        ticker_wheel_cycles = [cycle for cycle in cap_group if cycle.is_wheel]
+        ticker_open_days = open_day_count(wheel_open_intervals(ticker_wheel_cycles, through, since))
         if ran_the_wheel:
             roi_on_avg_wheel_pct, annualized_wheel_roc_pct = roi_and_annualized(
-                wheel_option_net, wheel_average, span
+                wheel_option_net, wheel_average, ticker_open_days
             )
             net_option_yield_pct, annualized_net_option_yield_pct = roi_and_annualized(
-                wheel_option_net, wheel_total_initial, span
+                wheel_option_net, wheel_total_initial, ticker_open_days
             )
         else:
             roi_on_avg_wheel_pct = annualized_wheel_roc_pct = None
             net_option_yield_pct = annualized_net_option_yield_pct = None
         total_position_roi_pct, annualized_total_position_roi_pct = roi_and_annualized(
-            total_position_pl, total_initial, span
+            position_pl, total_initial, ticker_open_days
         )
         rows.append(
             {
@@ -1370,6 +1769,7 @@ def ticker_summary(
                 "option_realized_pl": option_net,
                 "wheel_core_realized_pl": sum(metric.wheel_core_realized_pl for metric in metrics),
                 "hedge_realized_pl": sum(metric.hedge_realized_pl for metric in metrics),
+                "spread_realized_pl": sum(metric.spread_realized_pl for metric in metrics),
                 "stock_realized_pl": sum(metric.stock_realized_pl for metric in metrics),
                 "net_realized_pl": net,
                 "open_premium": sum(metric.option_open_premium for metric in metrics),
@@ -1389,13 +1789,17 @@ def ticker_summary(
                 "wheel_initial_collateral": wheel_total_initial,
                 "peak_capital": max((point.total for point in series), default=0.0),
                 "capital_now": series[-1].total if series else 0.0,
-                "days_span": span,  # denominator of the 365/span annualizing factor below
-                "profit_per_day": wheel_option_net / span if ran_the_wheel else None,
+                # Days a wheel cycle was open: the PPD and annualizing denominator.
+                "open_days": ticker_open_days,
+                "profit_per_day": wheel_option_net / ticker_open_days if ran_the_wheel and ticker_open_days else None,
+                # PPD's numerator: option P/L from wheel cycles only.
+                "wheel_option_realized_pl": wheel_option_net,
                 "roi_on_avg_wheel_pct": roi_on_avg_wheel_pct,
                 "annualized_wheel_roc_pct": annualized_wheel_roc_pct,
                 "total_initial_collateral": total_initial,
                 "dividends_received": dividends_total,
                 "stock_unrealized_pl": stock_unrealized_total,
+                "option_open_pl": option_open_total,
                 "net_option_yield_pct": net_option_yield_pct,
                 "annualized_net_option_yield_pct": annualized_net_option_yield_pct,
                 "total_position_roi_pct": total_position_roi_pct,
@@ -1408,7 +1812,7 @@ def ticker_summary(
     return rows
 
 
-def realized_pl_series(cycles: Sequence[Cycle]) -> list[dict]:
+def realized_pl_series(cycles: Sequence[Cycle], *, books: Set[str] | None = None) -> list[dict]:
     """Cumulative option premium P/L and stock P/L, by event date.
 
     ``option_pl`` is the net option cash flow -- credits received minus debits
@@ -1416,11 +1820,18 @@ def realized_pl_series(cycles: Sequence[Cycle]) -> list[dict]:
     underlying's price. ``stock_pl`` is realized gain/loss from selling
     shares: a separate source of profit or loss driven by price movement, not
     premium. ``total_pl`` is their sum, the full wheel result.
+
+    ``books`` keeps only option legs in those books (see :func:`leg_book`); the
+    PPD track passes ``{WHEEL_BOOK}`` so it matches the headline's wheel-only
+    numerator. ``None`` counts every leg.
     """
     daily: dict[date, list[float]] = {}
 
     for cycle in cycles:
+        legs_by_book = leg_book(cycle) if books is not None else None
         for leg in cycle.legs:
+            if legs_by_book is not None and legs_by_book[leg.leg_id] not in books:
+                continue
             for close in leg.closes:
                 slot = daily.setdefault(close.date, [0.0, 0.0])
                 slot[0] += leg.cash_per_contract * close.contracts + close.cash
@@ -1453,28 +1864,33 @@ def _monday(day: date) -> date:
     return day - timedelta(days=day.weekday())
 
 
+def day_intervals_from_iso(pairs: Iterable[Sequence[str]]) -> list[tuple[date, date]]:
+    """Turn stored ISO ``(first, last)`` open-day pairs back into dates."""
+    return [(date.fromisoformat(first), date.fromisoformat(last)) for first, last in pairs]
+
+
 def weekly_ppd_series(
     pnl_rows: Sequence[dict],
-    first_date: date | None,
+    open_intervals: Sequence[tuple[date, date]],
     through: date,
 ) -> list[dict]:
     """Wheel Profit-Per-Day resolved to ISO weeks, two tracks per week.
 
     ``pnl_rows`` is :func:`realized_pl_series` output (or the same-shaped
     combined series): one row per date something closed, carrying ``option_pl``
-    (realized option cash flow, never stock). ``first_date`` is the start of the
-    PPD denominator -- the earliest cycle start -- and ``through`` the series
-    end.
+    (realized option cash flow, never stock). ``open_intervals`` are the merged
+    wheel-open day ranges (:func:`wheel_open_intervals`), the PPD denominator;
+    ``through`` is the series end.
 
     Per week (Monday-anchored, zero-filled between the first and last active
     week):
 
     * ``weekly_ppd`` -- that week's realized option P&L / 7. Spiky by nature:
       realized P&L lands in lumps when legs close, so a quiet week reads $0/day.
-    * ``cum_ppd`` -- running option P&L / running calendar days since
-      ``first_date``. This is "the wheel's PPD as of that week"; its final point
+    * ``cum_ppd`` -- running option P&L / running wheel-open days up to that
+      week's end. This is "the wheel's PPD as of that week"; its final point
       equals the headline Profit-Per-Day tile (both are
-      ``option_realized_pl / days_span``).
+      ``option_realized_pl / open_days``).
     """
     by_week: dict[date, float] = {}
     for row in pnl_rows:
@@ -1484,9 +1900,12 @@ def weekly_ppd_series(
     if not by_week:
         return []
 
-    denom_start = first_date or min(by_week)
     first_week = min(by_week)
-    last_week = min(max(by_week), _monday(through))
+    # Runs to the week holding ``through`` even when nothing closed after an
+    # earlier week: stopping at the last active week would measure that
+    # week's running PPD to ``through`` (the headline's days) and drop the
+    # quiet weeks in between.
+    last_week = _monday(through)
 
     rows: list[dict] = []
     cum = 0.0
@@ -1495,11 +1914,15 @@ def weekly_ppd_series(
         week_pl = by_week.get(week, 0.0)
         cum += week_pl
         week_end = week + timedelta(days=6)
-        # Denominator = days elapsed as of this week's end. The final (usually
+        # Denominator = wheel-open days up to this week's end. The final (usually
         # partial) week counts through ``through`` itself, so the last point is
-        # exactly option_realized_pl / days_span -- the headline PPD.
+        # exactly option_realized_pl / open_days -- the headline PPD.
         horizon = through if week == last_week else min(week_end, through)
-        cum_days = max((horizon - denom_start).days, 1)
+        cum_days = open_day_count(
+            merge_day_intervals(
+                (first, min(last, horizon)) for first, last in open_intervals if first <= horizon
+            )
+        )
         rows.append(
             {
                 "period": week.isoformat(),
@@ -1509,7 +1932,8 @@ def weekly_ppd_series(
                 "weekly_ppd": round(week_pl / 7.0, 2),
                 "cum_option_pl": round(cum, 2),
                 "cum_days": cum_days,
-                "cum_ppd": round(cum / cum_days, 2),
+                # No wheel day yet means no per-day rate, never a divide by zero.
+                "cum_ppd": round(cum / cum_days, 2) if cum_days else None,
             }
         )
         week += timedelta(days=7)
@@ -1785,14 +2209,10 @@ def wheel_state_breakdown(cycles: Sequence[Cycle], through: date) -> dict:
 # committed TO the wheel (a contribution), negative = capital -- plus
 # whatever it earned or lost -- returned FROM the wheel (a withdrawal).
 #
-# Two simplifications apply to both functions below, consistently: neither
-# nets credit-spread collateral (wheel.metrics.capital_timeline's
-# spread_collateral) -- each leg's own naked collateral is used instead, so a
-# cycle with a paired credit spread overstates the capital committed to it --
-# and neither includes dividends received on held shares. Both are left out
-# rather than half-modelled; a cycle-level "how much did spreads/dividends
-# move this" figure already exists elsewhere (CycleMetrics) for anyone who
-# needs it.
+# Both functions count a paired credit spread at its width, the same capital
+# capital_timeline reports, and leave out dividends received on held shares.
+# Together they tie out: ending value less net money in, plus dividends, is the
+# mark-to-market P/L of the wheels they cover.
 
 
 def _cycle_writes_covered_calls(cycle: Cycle) -> bool:
@@ -1832,12 +2252,63 @@ def _assignment_lot_dates(cycle: Cycle) -> set[date]:
     counting *shares* but leaves the resulting lot tagged ``FROM_PURCHASE``
     even though the cash came from the very put contribution
     ``wheel_cash_flow_events`` already counted. ``cycle.assignments`` is
-    populated on *both* paths alike, so matching a lot's own ``acquired``
-    date against every ``direction == "ACQUIRE"`` assignment date here --
-    rather than trusting the lot's own source tag -- is what keeps that
-    contribution from being counted a second time.
+    populated on *both* paths alike. Only for day-level questions: shares bought on
+    an assignment day share the date, so to ask whether one lot came from an
+    assignment use ``ShareLot.from_put_assignment``.
     """
     return {a.date for a in cycle.assignments if a.direction == "ACQUIRE"}
+
+
+def _open_option_capital(cycle: Cycle, leg: OptionLeg, day: date) -> float:
+    """Capital one option leg ties up at the end of ``day``, by
+    :func:`capital_timeline`'s rule: a paired credit spread's width sits on its
+    short leg, and whatever isn't paired (any more) counts in full.
+    """
+    leg_by_id = {other.leg_id: other for other in cycle.legs}
+    spread_capital = paired = 0.0
+    for spread in cycle.spreads:
+        if leg.leg_id not in (spread.short_leg_id, spread.long_leg_id):
+            continue
+        active = _active_spread_contracts(spread, leg_by_id, day)
+        paired += active
+        if leg.leg_id == spread.short_leg_id:
+            spread_capital += active * spread.collateral_per_contract
+    unpaired = max(leg.remaining_contracts_on(day) - paired, 0.0)
+    return spread_capital + unpaired * leg.collateral_per_contract
+
+
+def _spread_leg_events(cycle: Cycle, leg: OptionLeg) -> list[tuple[date, float, str]]:
+    """Dated flows for a leg paired into a credit spread. Its capital changes
+    whenever either side of the spread closes, so each day's flow is the change
+    in capital less what that day's closes earned. An assigned put needs its
+    whole strike in cash, which then sits in the shares.
+    """
+    partner_ids = {
+        leg_id
+        for spread in cycle.spreads
+        if leg.leg_id in (spread.short_leg_id, spread.long_leg_id)
+        for leg_id in (spread.short_leg_id, spread.long_leg_id)
+    }
+    days = {leg.open_date} | {
+        close.date for other in cycle.legs if other.leg_id in partner_ids for close in other.closes
+    }
+    events: list[tuple[date, float, str]] = []
+    capital_before = 0.0
+    for day in sorted(day for day in days if day >= leg.open_date):
+        capital = _open_option_capital(cycle, leg, day)
+        closes = [close for close in leg.closes if close.date == day]
+        realized = sum(leg.cash_per_contract * close.contracts + close.cash for close in closes)
+        into_shares = sum(
+            leg.collateral_per_contract * close.contracts
+            for close in closes
+            if close.action == ASSIGNED and leg.strategy == CSP
+        )
+        amount = capital - capital_before + into_shares - realized
+        if abs(amount) > 1e-9:
+            kind = "open" if amount > 0 else "close"
+            events.append((day, amount, f"{cycle.underlying} {leg.strategy} {kind}"))
+        capital_before = capital
+    return events
 
 
 def wheel_cash_flow_events(cycles: Sequence[Cycle]) -> list[tuple[date, float, str]]:
@@ -1886,7 +2357,11 @@ def wheel_cash_flow_events(cycles: Sequence[Cycle]) -> list[tuple[date, float, s
             # A lone directional/long-only cycle is not wheel capital -- same
             # exclusion the never-covered-call buy-and-hold lot gets below.
             continue
+        spread_leg_ids = {leg_id for s in cycle.spreads for leg_id in (s.short_leg_id, s.long_leg_id)}
         for leg in cycle.legs:
+            if leg.leg_id in spread_leg_ids:
+                events.extend(_spread_leg_events(cycle, leg))
+                continue
             unit = leg.collateral_per_contract
             if unit > 1e-9:
                 events.append((leg.open_date, unit * leg.contracts, f"{cycle.underlying} {leg.strategy} open"))
@@ -1899,11 +2374,10 @@ def wheel_cash_flow_events(cycles: Sequence[Cycle]) -> list[tuple[date, float, s
                     events.append((close.date, -withdrawal, f"{cycle.underlying} {leg.strategy} close"))
 
         cycle_writes_calls = _cycle_writes_covered_calls(cycle)
-        assignment_dates = _assignment_lot_dates(cycle)
         for lot in cycle.share_lots:
             if not lot.basis_known or lot.basis_per_share is None:
                 continue
-            assigned = lot.source == FROM_PUT_ASSIGNMENT or lot.acquired in assignment_dates
+            assigned = lot.from_put_assignment
             if not assigned and not cycle_writes_calls:
                 # A plain buy-and-hold lot the cycle never wrote a call
                 # against -- not wheel capital, same as a non-wheel ETF
@@ -1928,14 +2402,18 @@ def wheel_cash_flow_events(cycles: Sequence[Cycle]) -> list[tuple[date, float, s
 
 
 def wheel_terminal_value(
-    cycles: Sequence[Cycle], through: date, current_prices: dict[str, float] | None = None
+    cycles: Sequence[Cycle],
+    through: date,
+    current_prices: dict[str, float] | None = None,
+    option_mark_prices: dict[str, float] | None = None,
 ) -> float:
     """Today's still-committed wheel capital, marked to market where
     possible -- the terminal flow that closes out :func:`wheel_cash_flow_events`'
     XIRR.
 
-    Open option collateral (put / call-proxy / long) uses the same naked
-    figure as the events above, for the same netting caveat. A currently-held
+    Every open option adds its capital (:func:`_open_option_capital`, as in the
+    events above) plus its gain or loss at ``option_mark_prices``, valued like
+    ``option_open_pl``: a leg with no price counts its whole premium. A currently-held
     share lot is included on the same basis the events above use --
     assignment-sourced lots always, a bought-outright lot only once its own
     cycle has written a covered call (:func:`_cycle_writes_covered_calls`) --
@@ -1957,13 +2435,14 @@ def wheel_terminal_value(
             continue  # not wheel capital -- see wheel_cash_flow_events
         for leg in cycle.legs:
             if leg.is_open:
-                total += leg.remaining_contracts * leg.collateral_per_contract
+                total += _open_option_capital(cycle, leg, date.max)
+                mark = (option_mark_prices or {}).get(leg.occ_symbol)
+                total += leg.open_premium if mark is None else leg.unrealized_pl(mark)
         cycle_writes_calls = _cycle_writes_covered_calls(cycle)
-        assignment_dates = _assignment_lot_dates(cycle)
         for lot in cycle.share_lots:
             if lot.remaining <= 1e-9 or not lot.basis_known or lot.basis_per_share is None:
                 continue
-            assigned = lot.source == FROM_PUT_ASSIGNMENT or lot.acquired in assignment_dates
+            assigned = lot.from_put_assignment
             if not assigned and not cycle_writes_calls:
                 continue
             # `.get(key, default)` only falls back when the key is *absent* --

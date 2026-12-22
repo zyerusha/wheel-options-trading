@@ -213,21 +213,21 @@ class TestRecommendationIsUnchanged(unittest.TestCase):
         self.assertEqual(with_zone.strike, without.strike)
         self.assertEqual(with_zone.status, without.status)
         self.assertEqual(
-            [(c.strike, c.rejected_reason) for c in with_zone.candidates],
-            [(c.strike, c.rejected_reason) for c in without.candidates],
+            [(c.strike, c.rejected_reason) for c in with_zone.primary.candidates],
+            [(c.strike, c.rejected_reason) for c in without.primary.candidates],
         )
         # The 0.30-delta pick ($150) sits just under the $150.79 zone, and it
         # is still the pick: resistance is reported, never acted on.
         self.assertEqual(with_zone.strike, 150.0)
-        self.assertEqual(with_zone.resistance.relationship, ccexit.BELOW_ZONE)
-        self.assertTrue(with_zone.resistance.near)
+        self.assertEqual(with_zone.primary.resistance.relationship, ccexit.BELOW_ZONE)
+        self.assertTrue(with_zone.primary.resistance.near)
 
     def test_no_pick_has_no_resistance_context(self):
         result = calculate_cc_to_exit(
             share_blocks=[ShareBlock(100, 130.0)], covered_shares=0, current_price=PRICE, expiry=EXPIRY,
             today=TODAY, calls=None, resistance=ceiling_analysis(),
         )
-        self.assertIsNone(result.resistance)
+        self.assertIsNone(result.primary.resistance)
 
 
 class TestStrikeGuidance(unittest.TestCase):
@@ -239,26 +239,25 @@ class TestStrikeGuidance(unittest.TestCase):
         self.zone = self.analysis.zones[0]
         self.context = resistance_context(self.analysis, 150.0, PRICE)
 
-    def guide(self, strike, qualifying=(145.0, 150.0, 155.0, 160.0, 175.0)):
-        return ccexit.strike_guidance(self.context, strike, qualifying)
+    def guide(self, strike):
+        return ccexit.strike_guidance(self.context, strike)
 
-    def test_below_suggests_a_higher_strike_only_when_one_qualifies(self):
+    def test_below_describes_the_cap_and_never_suggests_another_strike(self):
         below = self.guide(145.0)
         self.assertEqual((below.position, below.label, below.title), ("below", "Below", "Below resistance"))
-        self.assertIn("consider a higher qualifying strike", below.text)
-        self.assertIn("usually pays less premium", below.text)  # the trade-off, not a promise
-        top = self.guide(145.0, qualifying=(140.0, 145.0))
-        self.assertEqual(top.position, ccexit.GUIDE_BELOW)
-        self.assertNotIn("consider", top.text)
-        self.assertIn("no higher strike qualifies", top.text)
+        self.assertEqual(below.text, "Caps your upside before the stock reaches resistance.")
 
-    def test_inside_suggests_a_strike_above_the_zone_only_when_one_qualifies(self):
+    def test_inside_describes_the_zone_and_never_suggests_another_strike(self):
         inside = self.guide(151.0)
         self.assertEqual(inside.label, "Inside")
-        self.assertIn("consider a qualifying strike above the zone", inside.text)
-        # 152.5 qualifies but is still inside the zone: nothing above it qualifies.
-        none_above = self.guide(151.0, qualifying=(150.0, 151.0, 152.5))
-        self.assertIn("no qualifying strike is above the zone", none_above.text)
+        self.assertEqual(inside.text, "Your shares would be called away while the stock is inside resistance.")
+
+    def test_no_guidance_sentence_suggests_a_higher_strike(self):
+        for strike in (145.0, 151.0, 155.0, 160.0, 175.0):
+            text = self.guide(strike).text.lower()
+            self.assertNotIn("higher", text)
+            self.assertNotIn("consider", text)
+            self.assertNotIn("premium", text)
 
     def test_just_above_versus_well_above_uses_one_zone_width(self):
         width = self.analysis.zone_width_pct
@@ -267,13 +266,13 @@ class TestStrikeGuidance(unittest.TestCase):
         self.assertEqual(self.guide(just_strike).position, ccexit.GUIDE_JUST_ABOVE)
         self.assertEqual(self.guide(well_strike).position, ccexit.GUIDE_WELL_ABOVE)
         self.assertIn("room to move through resistance", self.guide(155.0).text)
-        self.assertIn("lower premium is worth it", self.guide(175.0).text)
+        self.assertIn("clear resistance before your shares are called away", self.guide(175.0).text)
 
     def test_no_resistance_is_neutral(self):
         flat = pricezones.analyze(bars_through([(0, 100), (260, 160)]), pricezones.RESISTANCE)
-        neutral = ccexit.strike_guidance(resistance_context(flat, 165.0, 160.0), 165.0, (165.0, 170.0))
+        neutral = ccexit.strike_guidance(resistance_context(flat, 165.0, 160.0), 165.0)
         self.assertEqual((neutral.position, neutral.label), (ccexit.GUIDE_NONE, "None found"))
-        self.assertEqual(neutral.text, "Decide using delta, profitability and the minimum exit.")
+        self.assertEqual(neutral.text, "Decide using delta, profitability and the breakeven.")
 
     def test_sentences_are_short_and_never_repeat_zone_prices(self):
         for strike in (145.0, 151.0, 155.0, 175.0):
@@ -290,7 +289,7 @@ class TestStrikeGuidance(unittest.TestCase):
         picked = by_strike["$150.00"]
         self.assertTrue(picked["picked"])
         self.assertEqual((picked["cells"][-2], picked["reason_label"]), ("Below", "Below resistance"))
-        self.assertIn("consider a higher qualifying strike", picked["reason"])
+        self.assertNotIn("consider", picked["reason"] or "")
         payload = _cc_exit_payload(result)["cc_to_exit_detail"]["resistance"]["strike_guidance"]
         self.assertEqual(
             {item["strike"]: item["label"] for item in payload},
@@ -304,8 +303,8 @@ class TestStrikeGuidance(unittest.TestCase):
             today=TODAY, calls=(_call(125, 0.70), _call(150, 0.30)), risk_free_rate=0.045,
             resistance=ceiling_analysis(),
         )
-        rejected = next(c for c in result.candidates if c.strike == 125)
-        self.assertIn("minimum exit", rejected.rejected_reason)
+        rejected = next(c for c in result.primary.candidates if c.strike == 125)
+        self.assertIn("breakeven", rejected.rejected_reason)
         self.assertIsNone(ccexit.candidate_guidance(result, rejected))
         row = next(r for r in tooltip_card(result)["sections"][0]["table"]["rows"] if r["cells"][0] == "$125.00")
         self.assertEqual((row["cells"][-2], row["result"], row["reason_label"]), ("-", "Rejected", None))
@@ -316,15 +315,15 @@ class TestPresentation(unittest.TestCase):
         result = _run(ceiling_analysis())
         detail = _cc_exit_payload(result, "XYZ")["cc_to_exit_detail"]["resistance"]
         card = tooltip_card(result, "XYZ")
-        zone = result.resistance.zone
+        zone = result.primary.resistance.zone
         self.assertTrue(detail["found"])
         self.assertEqual((detail["zone"]["low"], detail["zone"]["high"]), (round(zone.low, 2), round(zone.high, 2)))
         self.assertEqual(detail["relationship"], "below")
-        self.assertEqual(detail["reason"], result.resistance.reason)
+        self.assertEqual(detail["reason"], result.primary.resistance.reason)
         context = card["context"]
         self.assertEqual(context["title"], "Historical resistance")
         self.assertEqual(context["value"], f"${zone.low:,.2f} to ${zone.high:,.2f}")
-        self.assertEqual(context["badge"], f"{result.resistance.strength_label} · {zone.score:.0f}/100")
+        self.assertEqual(context["badge"], f"{result.primary.resistance.strength_label} · {zone.score:.0f}/100")
         self.assertEqual(context["text"], detail["reason"])
         stats = {stat["label"]: stat["value"] for stat in context["stats"]}
         self.assertEqual(stats["Relationship"], "Below resistance")

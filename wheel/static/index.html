@@ -326,7 +326,7 @@
             <li><strong>Type</strong>: CC = covered call; CSP = cash-secured put.</li>
             <li><strong>CC TO EXIT</strong>: strike for the next covered call on shares no open call covers yet. It must be at least 2% above what those shares cost and make money if assigned; of the strikes that pass, it picks the one with delta closest to 0.30 (about 35 days out). Shows ALL SHARES COVERED when every share already has a call, or NO QUALIFYING CC with the reason when no strike passes.</li>
             <li><strong>CSP TO ENTER</strong>: put strike to sell next, anchored to historical support below the price (swing lows scored 0-100 on touches, recency, bounce, moving averages, volume and round numbers), with delta near 0.25 and at least 30% annualized on strike collateral (about 35 days out). Shows NO QUALIFYING CSP with the reason when no put passes. Support strength is historical evidence, not a guarantee.</li>
-            <li><strong>Profit Target</strong>: share price where the wheel reaches its target profit.</li>
+            <li><strong>Profit Target</strong>: price that clears your cost, your breakevens and the nearest past resistance by 2%. Minimum exit is the same without resistance. Green once the price is past the minimum exit; red when it is below it and the wheel is losing money now.</li>
             <li><strong>Gap to Target</strong>: (target - last price) ÷ last price, where the target is the Profit Target on a CC row and the CSP TO ENTER strike on a CSP row.</li>
             <li>Hover a value or column heading for the exact calculation.</li>
           </ul>
@@ -406,6 +406,9 @@
                 <button class="toggle" id="capital-mode" aria-pressed="false">
                   % of total
                 </button>
+                <button class="toggle" id="capital-scale" aria-pressed="false">
+                  Log scale
+                </button>
                 <button
                   class="toggle"
                   data-twin="capital-table"
@@ -466,12 +469,15 @@
             </header>
 
             <ul class="hint-list">
-              <li><strong>Net premium</strong>: STO premium minus BTC cost for closed option trades.</li>
-              <li><strong>Stock P/L</strong>: realized profit or loss on shares sold.</li>
-              <li><strong>Full Wheel P/L</strong>: net option premium plus realized stock P/L.</li>
-              <li><strong>Solid line</strong>: realized P/L from closed trades.</li>
-              <li><strong>Dashed point</strong>: current mark-to-market value of open positions plus dividends. Not realized.</li>
-              <li>This chart measures Wheel P/L only; it is not a buy-and-hold comparison.</li>
+              <li><strong>Wheel premium P/L (realized)</strong> (solid purple): puts and covered calls only, with no spreads or hedges.</li>
+              <li><strong>Hedges and long options P/L (realized)</strong> (solid blue): long puts and calls used as protection or as directional bets.</li>
+              <li><strong>Spread P/L with its assigned shares (realized)</strong> (solid magenta): a credit spread's own option P/L, plus the stock P/L of shares its put assignment left you holding. Read it as one result.</li>
+              <li><strong>Other stock P/L (realized)</strong> (solid green): shares sold that did not come from a spread assignment.</li>
+              <li><strong>Stock P/L (unrealized)</strong> (dotted green): current value of shares still held, minus their cost.</li>
+              <li><strong>Dividends</strong> (amber): dividends from wheel shares, net of fees and foreign tax.</li>
+              <li><strong>Total P/L (mark-to-market)</strong> (thick orange): the sum of the lines above, with open options added today.</li>
+              <li><strong>Today</strong> (hollow dots): uses live prices. Open options are added at current value (square marker); past option values are unavailable.</li>
+              <li><strong>Scope</strong>: wheel P/L only, not a buy-and-hold comparison.</li>
             </ul>
 
             <div class="chart-scroll">
@@ -496,7 +502,7 @@
 
               <ul class="hint-list">
                 <li><strong>Account value</strong>: broker-reported account value for that date.</li>
-                <li><strong>XIRR</strong>: annualized return that accounts for the timing of deposits and withdrawals.</li>
+                <li><strong>XIRR</strong>: return that accounts for when deposits and withdrawals happened. The whole-account return follows the dates you pick; with no dates it is per full year.</li>
               </ul>
 
               <div id="net-worth-empty" class="notice" hidden></div>
@@ -539,9 +545,10 @@
               <ul class="hint-list">
                 <li>Bars: actual cash movement, using the settlement date.</li>
                 <li><strong>In</strong>: option premium received and dividends.</li>
-                <li><strong>Out</strong>: BTC costs and premiums paid for protective options.</li>
+                <li><strong>Out</strong>: buying back short options (BTC), buying long options (BTO, e.g. LEAP calls or protective puts), and fees.</li>
                 <li>Assignment and exercise move shares, not cash, so they are excluded from the bars.</li>
-                <li><strong>Wheel realized P/L</strong> (line): money from positions that have actually closed - the real test of profitability, since cash can come in before a position closes.</li>
+                <li><strong>Realized option P/L</strong> (line): profit or loss on every option trade (wheel, spread and hedge) that closed that month (bought back, expired or assigned). Stock is left out. Premium counts here when the trade closes, not when you sell it, so the line trails the bars while trades are open. All months together add up to every option trade's P/L. The Performance card's Option P/L (realized) also adds the stock result of shares a spread left you.</li>
+                <li>Stock P/L from selling or being called away is not on this chart, since share sales aren't in the bars either; see Periodic P/L.</li>
               </ul>
 
               <div class="tiles" id="cashflow-tiles"></div>
@@ -599,7 +606,7 @@
             <!-- Cash flow vs. wheel P/L gap -->
             <div class="card-subsection">
               <header>
-                <h3>Cash flow vs. wheel P/L gap</h3>
+                <h3>Cash in open option trades</h3>
                 <button
                   class="toggle"
                   data-twin="gap-table"
@@ -610,11 +617,11 @@
               </header>
 
               <ul class="hint-list">
-                <li>Difference between option cash collected and realized option P/L. The gap is cash still tied to open trades.</li>
-                <li><strong>Rising</strong>: open trades are holding more collected premium.</li>
-                <li><strong>Falling</strong>: open trades are closing and premium is becoming realized P/L.</li>
-                <li><strong>Normal</strong>: rises when new positions open and falls when they close.</li>
-                <li><strong>Watch for</strong>: a persistent gap can mean significant premium remains exposed in open trades.</li>
+                <li>Option cash minus realized option P/L, added up week by week. The total is money sitting in option trades that haven't closed yet.</li>
+                <li><strong>Above zero</strong>: you're holding premium from short options still open.</li>
+                <li><strong>Below zero</strong>: you've paid for long options (like LEAP calls) you still hold.</li>
+                <li><strong>Rising</strong>: new short options sold.</li>
+                <li><strong>Falling</strong>: trades closing into realized P/L, or new long options bought.</li>
               </ul>
 
               <div class="chart-scroll">
@@ -640,8 +647,8 @@
               </header>
 
               <ul class="hint-list">
-                <li><strong>PPD</strong>: realized option profit divided by elapsed days, including weekends. Expressed as $/day.</li>
-                <li><strong>Line</strong>: cumulative option PPD since the first trade.</li>
+                <li><strong>PPD</strong>: realized option profit divided by wheel-open days, meaning days a wheel was open (first and last day both count, weekends included). Days with no wheel open are left out. Expressed as $/day.</li>
+                <li><strong>Line</strong>: cumulative option PPD since the first trade, over wheel-open days.</li>
                 <li><strong>Bars</strong>: each week's option profit divided by 7.</li>
               </ul>
 
@@ -809,7 +816,7 @@
             <li><strong>ROI</strong>: option profit plus realized share profit ÷ initial capital committed. Not annualized.</li>
             <li><strong>Wheel ROC</strong>: option profit ÷ average capital committed, annualized. Measures option-selling return on capital.</li>
             <li><strong>Net Option Yield</strong>: option profit ÷ initial capital committed, annualized. Excludes share P/L.</li>
-            <li><strong>Total Position ROI</strong>: option profit + share P/L + dividends ÷ initial capital committed, annualized.</li>
+            <li><strong>Total Position ROI</strong>: option profit + open options at today's price + share P/L + dividends ÷ initial capital committed, annualized.</li>
           </ul>
 
           <div style="overflow-x: auto">
@@ -1172,11 +1179,13 @@
           </div>
 
           <div id="tradelog-breakeven" class="tradelog-ppd" hidden>
-            <div class="ti-head">Break-even price over time</div>
+            <div class="ti-head">Breakeven price over time</div>
 
             <p class="hint" style="margin-top: 0">
-              The break-even share price after each transaction. It changes as option premium and dividends affect the position. The red line is today's price.
+              The share price at which selling every share would leave this wheel at $0. It steps down when you collect premium and up when you buy shares or pay to close. Red shading: breakeven was above today's price. Green: at or below it. Hover a step for that day's transactions.
             </p>
+
+            <div id="tradelog-breakeven-summary" class="tradelog-summary be-summary"></div>
 
             <div class="chart-scroll">
               <svg id="chart-tradelog-breakeven" role="img"></svg>
@@ -1189,7 +1198,7 @@
             <div class="ti-head">PPD by week</div>
 
             <p class="hint" style="margin-top: 0">
-              PPD: each bar is weekly option profit ÷ 7. The line is cumulative option profit ÷ elapsed days since the wheel started.
+              PPD: each bar is weekly option profit ÷ 7. The line is cumulative option profit ÷ wheel-open days since the wheel started.
             </p>
 
             <div class="chart-scroll">

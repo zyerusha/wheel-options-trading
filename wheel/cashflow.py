@@ -12,7 +12,9 @@ option cash of its own (Fidelity settles that on the equity leg), so it does
 not appear here at all -- see "Capital allocations" below.
 
 **Realized credits** are premium received selling to open (``STO``) and
-dividends (including reinvestments and in-lieu-of-dividend payouts).
+dividends (including in-lieu-of-dividend payouts). A dividend reinvestment's
+share purchase is a capital allocation like any other (the parser reads it as
+``BUY_STOCK``); the dividend that paid for it is still a credit here.
 **Realized debits** are premium paid buying to close a short (``BTC``) or
 opening a long hedge (``BTO`` -- a protective put or a long call). Closing a
 long option (``STC``) can land on either side, since a profitable exit is a
@@ -74,7 +76,6 @@ _LEDGER_PATTERNS: Sequence[tuple[str, str]] = (
     (r"DECREASE\s+COLLATERAL|INCREASE\s+COLLATERAL", _EXCLUDED),
     (r"IN\s+LIEU\s+OF.*PAYOUT", _DIVIDEND),
     (r"DIVIDEND\s+RECEIVED", _DIVIDEND),
-    (r"REINVESTMENT", _DIVIDEND),
     (r"FEE\s+CHARGED", _CHARGE),
     (r"FOREIGN\s+TAX\s+PAID", _CHARGE),
     (r"INTEREST\s+(FULLY\s+)?PAID", _CHARGE),
@@ -101,6 +102,28 @@ def dividend_transactions(transactions: Sequence[Transaction]) -> list[Transacti
     """
     return [
         t for t in transactions if t.action == OTHER and _classify_ledger_row(t.action_raw) == _DIVIDEND
+    ]
+
+
+# Charges the broker books against one holding, not the whole account: an ADR
+# depositary's pass-through fee and tax withheld on that stock's dividends.
+# Margin interest and other account-level charges carry no ticker and stay out.
+_TICKER_CHARGE_RE = re.compile(r"FEE\s+CHARGED|FOREIGN\s+TAX\s+PAID")
+
+
+def ticker_charge_transactions(transactions: Sequence[Transaction]) -> list[Transaction]:
+    """Every ``OTHER``-action ADR fee or foreign-tax row that names a stock
+    ticker. They are a cost of holding that stock, so a wheel's dividend
+    income is reported net of them (``wheel.metrics.dividends_by_cycle``);
+    the monthly cash-flow statement keeps booking them as account charges."""
+    return [
+        t
+        for t in transactions
+        if t.action == OTHER
+        and t.underlying
+        and re.fullmatch(r"[A-Z][A-Z.]{0,5}", t.underlying)
+        and _classify_ledger_row(t.action_raw) == _CHARGE
+        and _TICKER_CHARGE_RE.search((t.action_raw or "").upper())
     ]
 
 
@@ -145,6 +168,65 @@ def _cash_effect(transaction: Transaction) -> tuple[float, float, float] | None:
     if transaction.action == OTHER:
         return _split_ledger_row(transaction)
     return None
+
+
+class _CashBucket:
+    """One period's cash, split two ways that always agree.
+
+    By direction: ``credits - debits - fees`` (the bars and table columns).
+    By source: ``option_cash + dividends - account_charges`` (option fills net
+    of their own commission; dividend rows; broker fees, foreign tax and
+    margin interest). Both equal the sum of the included rows' ``amount``.
+
+    The source split exists so option cash can be compared with realized
+    option P/L (``wheel.metrics.realized_pl_series``): over the same
+    transactions, option cash - realized option P/L = premium still sitting in
+    open legs. Dividends and charges have no option-P/L counterpart.
+    """
+
+    __slots__ = ("credits", "debits", "fees", "option_cash", "dividends", "account_charges")
+
+    def __init__(self) -> None:
+        self.credits = self.debits = self.fees = 0.0
+        self.option_cash = self.dividends = self.account_charges = 0.0
+
+    def add(self, transaction: Transaction) -> None:
+        effect = _cash_effect(transaction)
+        if effect is None:
+            return
+        credit, debit, fee = effect
+        self.credits += credit
+        self.debits += debit
+        self.fees += fee
+        net = credit - debit - fee
+        if transaction.action != OTHER:
+            self.option_cash += net
+        elif _classify_ledger_row(transaction.action_raw) == _DIVIDEND:
+            self.dividends += net
+        else:
+            self.account_charges -= net
+
+    def row_fields(self) -> dict:
+        return {
+            "gross_credits": round(self.credits, 2),
+            "gross_debits": round(self.debits, 2),
+            "fees": round(self.fees, 2),
+            "net_cash_flow": round(self.credits - self.debits - self.fees, 2),
+            "option_cash_flow": round(self.option_cash, 2),
+            "dividends": round(self.dividends, 2),
+            "account_charges": round(self.account_charges, 2),
+        }
+
+
+def _bucket_cash(transactions: Sequence[Transaction], period_key) -> dict:
+    """``{period_key(event_date): _CashBucket}`` for every period with cash."""
+    buckets: dict = {}
+    for transaction in transactions:
+        effect = _cash_effect(transaction)
+        if effect is None or not any(effect):
+            continue
+        buckets.setdefault(period_key(transaction.event_date), _CashBucket()).add(transaction)
+    return buckets
 
 
 # --------------------------------------------------------------------------
@@ -207,18 +289,7 @@ def monthly_cashflow_series(
     the full month range has already been walked -- a display crop, not a
     reason to compute a shorter table.
     """
-    buckets: dict[tuple[int, int], list[float]] = {}
-    for transaction in transactions:
-        effect = _cash_effect(transaction)
-        if effect is None:
-            continue
-        credit, debit, fee = effect
-        if credit == 0.0 and debit == 0.0 and fee == 0.0:
-            continue
-        slot = buckets.setdefault(_month_key(transaction.event_date), [0.0, 0.0, 0.0])
-        slot[0] += credit
-        slot[1] += debit
-        slot[2] += fee
+    buckets = _bucket_cash(transactions, _month_key)
 
     if not buckets:
         return []
@@ -231,18 +302,15 @@ def monthly_cashflow_series(
     rows: list[dict] = []
     year, month = first_year, first_month
     while (year, month) <= (last_year, last_month):
-        credit, debit, fee = buckets.get((year, month), [0.0, 0.0, 0.0])
+        bucket = buckets.get((year, month), _CashBucket())
         avg_collateral = month_average_collateral(capital_points, year, month)
-        net = credit - debit - fee
+        net = bucket.credits - bucket.debits - bucket.fees
         rows.append(
             {
                 "year": year,
                 "month": month,
                 "period": f"{year:04d}-{month:02d}",
-                "gross_credits": round(credit, 2),
-                "gross_debits": round(debit, 2),
-                "fees": round(fee, 2),
-                "net_cash_flow": round(net, 2),
+                **bucket.row_fields(),
                 "avg_collateral": round(avg_collateral, 2),
                 "monthly_yield_pct": (
                     round(100.0 * net / avg_collateral, 4) if avg_collateral > 1e-9 else None
@@ -289,18 +357,7 @@ def weekly_cashflow_series(
     date onward -- a display crop applied after the full week range has been
     walked, mirroring ``monthly_cashflow_series``'s own ``since`` handling.
     """
-    buckets: dict[date, list[float]] = {}
-    for transaction in transactions:
-        effect = _cash_effect(transaction)
-        if effect is None:
-            continue
-        credit, debit, fee = effect
-        if credit == 0.0 and debit == 0.0 and fee == 0.0:
-            continue
-        slot = buckets.setdefault(_week_start(transaction.event_date), [0.0, 0.0, 0.0])
-        slot[0] += credit
-        slot[1] += debit
-        slot[2] += fee
+    buckets = _bucket_cash(transactions, _week_start)
 
     if not buckets:
         return []
@@ -311,17 +368,12 @@ def weekly_cashflow_series(
     rows: list[dict] = []
     week = first_week
     while week <= last_week:
-        credit, debit, fee = buckets.get(week, [0.0, 0.0, 0.0])
-        net = credit - debit - fee
         rows.append(
             {
                 "period": week.isoformat(),
                 "week_start": week.isoformat(),
                 "week_end": (week + timedelta(days=6)).isoformat(),
-                "gross_credits": round(credit, 2),
-                "gross_debits": round(debit, 2),
-                "fees": round(fee, 2),
-                "net_cash_flow": round(net, 2),
+                **buckets.get(week, _CashBucket()).row_fields(),
             }
         )
         week += timedelta(days=7)
@@ -363,6 +415,7 @@ def range_summary(rows: Sequence[dict], capital_points: Sequence[tuple[date, flo
             "as_of": as_of.isoformat(),
             "months_counted": 0,
             "cash_flow": 0.0,
+            "option_cash_flow": 0.0,
             "avg_monthly_income": None,
             "avg_collateral": 0.0,
             "annualized_cash_on_cash_return_pct": None,
@@ -370,6 +423,7 @@ def range_summary(rows: Sequence[dict], capital_points: Sequence[tuple[date, flo
 
     months_counted = len(rows)
     cash_flow = sum(row["net_cash_flow"] for row in rows)
+    option_cash_flow = sum(row["option_cash_flow"] for row in rows)
     avg_monthly_income = cash_flow / months_counted
 
     avg_collateral = time_weighted_average(capital_points, value=lambda point: point[1])
@@ -382,6 +436,7 @@ def range_summary(rows: Sequence[dict], capital_points: Sequence[tuple[date, flo
         "as_of": as_of.isoformat(),
         "months_counted": months_counted,
         "cash_flow": round(cash_flow, 2),
+        "option_cash_flow": round(option_cash_flow, 2),
         "avg_monthly_income": round(avg_monthly_income, 2),
         "avg_collateral": round(avg_collateral, 2),
         "annualized_cash_on_cash_return_pct": annualized_cash_on_cash_return_pct,

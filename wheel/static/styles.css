@@ -27,6 +27,8 @@
   --series-2: #eb6834;
   --series-3: #1baf7a;
   --series-4: #eda100;
+  --series-5: #8a4fd0;
+  --series-7: #c2187e;
 
   --pos: #2a78d6;
   --neg: #e34948;
@@ -67,6 +69,8 @@
     --series-2: #d95926;
     --series-3: #199e70;
     --series-4: #c98500;
+    --series-5: #a878e6;
+    --series-7: #ef5fb0;
     --pos: #3987e5;
     --neg: #e66767;
     --gain-strong: #2ea44f;
@@ -97,7 +101,9 @@
   --series-2: #d95926;
   --series-3: #199e70;
   --series-4: #c98500;
+  --series-5: #a878e6;
   --pos: #3987e5;
+  --series-7: #ef5fb0;
   --neg: #e66767;
   --gain-strong: #2ea44f;
   --gain-soft: #9be9a8;
@@ -2429,6 +2435,31 @@ tr.detail > td {
   }
 }
 
+/* Support holding-risk warning on a Last Price cell: blinks while the stock is
+   approaching, testing or has broken a support zone. Broken is red. Reduced
+   motion keeps the colour and bold only. */
+.support-warning {
+  color: var(--warning);
+  font-weight: 700;
+  animation: support-blink 1s steps(2, start) infinite;
+}
+
+.support-warning.support-broken {
+  color: var(--critical);
+}
+
+@keyframes support-blink {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .support-warning {
+    animation: none;
+  }
+}
+
 .wheel-stage.csp .arc {
   stroke: var(--series-1);
 }
@@ -2509,23 +2540,29 @@ tr.detail > td {
   fill: var(--series-1);
 }
 
-/* Under-water / above-water badge on the Break-even chart: a red warning when
-   the stock is below break-even, a steady green happy face when above. */
-#chart-tradelog-breakeven .be-water-badge {
-  font-size: 13px;
-  font-weight: 700;
-  paint-order: stroke;
-  stroke: var(--surface-1);
-  stroke-width: 3px;
-  stroke-linejoin: round;
+/* Profit Target value at the Break-even chart's right edge: the same purple
+   as its dashed line. */
+#chart-tradelog-breakeven .chart-endpoint-value.be-target-label {
+  fill: var(--target);
 }
 
-#chart-tradelog-breakeven .be-water-under {
-  fill: var(--neg);
+/* The readout above the Break-even chart reuses the wheel summary grid, a
+   little tighter since it sits inside the chart's box. */
+.tradelog-summary.be-summary {
+  margin: 4px 0 10px;
+  padding: 8px 10px;
 }
 
-#chart-tradelog-breakeven .be-water-above {
-  fill: var(--good);
+/* Its own `display: grid` would otherwise beat the browser's [hidden]. */
+.tradelog-summary.be-summary[hidden] {
+  display: none;
+}
+
+/* Dashed reference lines (share price now, profit target) in the legend. */
+.legend i.line.dashed {
+  height: 0;
+  border-top: 2px dashed;
+  border-radius: 0;
 }
 
 .tradelog-ppd .ti-head {
@@ -3108,6 +3145,13 @@ body.presentation .wrap {
 .spreads-table th,
 .spreads-table td {
   padding: 6px 5px;
+}
+
+/* A figure's state in words under it (Profit Target: "REACHED"). */
+.cell-state {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .spreads-table td .sub {

@@ -319,6 +319,43 @@ class TestBuildRefreshesOnLivePrice(unittest.TestCase):
                 api_module.marketdata.get_last_prices = original_last
 
 
+class TestDateFilteredWheelRowsAddUpToTheAccount(unittest.TestCase):
+    """A date-filtered wheel keeps its id but holds fewer trades. Its row must
+    be measured from those trades, not from the full-history wheel of the
+    same id, or the wheel rows stop adding up to the account.
+    """
+
+    def test_filtered_wheel_row_excludes_trades_before_the_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "History_for_Account.csv")
+            _write_history_csv(
+                path,
+                [
+                    '01/05/2026,"YOU SOLD OPENING TRANSACTION PUT (MU) ...",-MU260320P100,'
+                    '"PUT ...",Cash,-1,3.00,0,0,,300.00,10000.00,01/05/2026',
+                    '03/02/2026,"YOU SOLD OPENING TRANSACTION PUT (MU) ...",-MU260417P90,'
+                    '"PUT ...",Cash,-1,2.00,0,0,,200.00,10200.00,03/02/2026',
+                    '03/10/2026,"YOU BOUGHT CLOSING TRANSACTION PUT (MU) ...",-MU260417P90,'
+                    '"PUT ...",Cash,1,0.50,0,0,,-50.00,10150.00,03/10/2026',
+                    '03/11/2026,"YOU SOLD OPENING TRANSACTION PUT (MU) ...",-MU260417P95,'
+                    '"PUT ...",Cash,-1,1.00,0,0,,100.00,10250.00,03/11/2026',
+                ],
+            )
+            dashboard = Dashboard(path, position_paths=[])
+            dashboard._option_mark_prices = lambda: {}
+            data = dashboard.build(Filters(start=date(2026, 3, 1)))
+        portfolio = data["portfolio"]
+        (wheel,) = data["cycles"]
+        (ticker,) = data["tickers"]
+        # In the window: $200 - $50 banked, and the $100 put still open.
+        self.assertAlmostEqual(portfolio["option_realized_pl"], 150.0)
+        self.assertAlmostEqual(portfolio["option_open_pl"], 100.0)
+        for row in (wheel, ticker):
+            self.assertAlmostEqual(row["option_realized_pl"], portfolio["option_realized_pl"])
+            self.assertAlmostEqual(row["option_open_pl"], portfolio["option_open_pl"])
+            self.assertAlmostEqual(row["total_position_roi_pct"], portfolio["total_position_roi_pct"], places=2)
+
+
 class TestCapitalThroughExtendsToPositionsSnapshot(unittest.TestCase):
     """A same-day account refresh with no trade -- the common case, most days
     nothing happens -- must still land on the capital chart, not vanish
@@ -601,10 +638,27 @@ class TestTradeLogUntrackedShares(unittest.TestCase):
         # $18,000 / 300 shares.
         self.assertEqual(wheel["untracked_cost_per_share"], 60.0)
         self.assertEqual(wheel["cost_basis_per_share"], 60.0)
-        # $60 cost less the $300 open call credit (valued at expiry) over 300 shares.
+        # Cash-flow: $60 cost less the $300 open call credit (valued at expiry) over 300 shares.
         self.assertAlmostEqual(wheel["break_even_price"], 59.0, places=2)
-        # max($60 cost, $59 break-even) x 1.02 = $61.20, rounded up to $0.50.
-        self.assertEqual(wheel["profit_target"], 61.5)
+        # Liquidation: the same 300 shares, the open call marked above its credit, so the
+        # wheel needs a higher price to net $0 if closed today. The Wheel Breakeven is the higher one.
+        self.assertAlmostEqual(wheel["liquidation_break_even_price"], 61.67, places=2)
+        self.assertAlmostEqual(wheel["wheel_breakeven_price"], 61.67, places=2)
+        # max($60 cost, $61.67 wheel breakeven) x 1.02 = $62.90, rounded up to $0.50.
+        self.assertEqual(wheel["minimum_exit"], 63.0)
+
+    def test_untracked_shares_are_marked_in_mark_to_market_pl(self):
+        # Mark-to-market covers the same 300 shares the breakevens do, at the broker's $60 average.
+        wheel, _ = self._xom_build([self.COVERED_CALL_ROW])
+        stock_leg = (wheel["current_price"] - 60.0) * 300.0
+        self.assertAlmostEqual(wheel["mark_to_market_pl"], stock_leg + wheel["open_option_pl"], delta=0.01)
+
+    def test_wheel_breakeven_is_the_higher_of_cash_flow_and_liquidation(self):
+        wheel, _ = self._xom_build([self.COVERED_CALL_ROW])
+        self.assertEqual(
+            wheel["wheel_breakeven_price"],
+            max(wheel["break_even_price"], wheel["liquidation_break_even_price"]),
+        )
 
     def test_running_break_even_starts_out_holding_the_untracked_shares(self):
         # Feeds the "Break-even price over time" chart, which had no points at

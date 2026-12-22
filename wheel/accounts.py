@@ -81,7 +81,10 @@ the reader last had selected instead):
   comparison window further back than your Positions export history alone
   would allow. Never used for anything but the benchmark comparison --
   Total value, Capital deployed, and every other current-state figure still
-  come only from real, itemized Positions data.
+  come only from real, itemized Positions data. A folder may also list
+  several dated values, ``[{"date": ..., "balance": ...}, ...]``: the
+  whole-account return over a selected date range needs the account's value on
+  that range's first day, e.g. the Dec 31 statement for a calendar year.
 
 See :func:`load_account_config` and :class:`AccountConfig`. Whichever way an
 account number is resolved, ``Dashboard.__init__``'s ``account_number``
@@ -117,6 +120,7 @@ from wheel import cashflow as cf
 from wheel import creditspreads
 from wheel import expiration as expiration_mod
 from wheel import marketdata
+from wheel import pnlhistory
 from wheel import taxes as taxes_mod
 from wheel import workflow as workflow_mod
 from wheel.closed_lots import (
@@ -127,6 +131,7 @@ from wheel.closed_lots import (
     realized_by_underlying,
 )
 from wheel.api import (
+    BENCHMARK_TICKERS,
     Dashboard,
     Filters,
     LiveQuoteBatch,
@@ -142,7 +147,15 @@ from wheel.api import (
     wheel_target_gap_pct,
 )
 from wheel.insights import portfolio_insights
-from wheel.metrics import roi_and_annualized, time_weighted_average, weekly_ppd_series
+from wheel.metrics import (
+    day_intervals_from_iso,
+    merge_day_intervals,
+    open_day_count,
+    roi_and_annualized,
+    time_weighted_average,
+    total_position_pl,
+    weekly_ppd_series,
+)
 from wheel.paths import DATA_DIR
 from wheel.positions import discover_position_snapshots, latest_snapshot, latest_snapshot_per_account, load_snapshots
 
@@ -230,7 +243,9 @@ class AccountConfig:
 
     folders: dict[str, str] = field(default_factory=dict)  # folder id -> account number
     ignore: list[str] = field(default_factory=list)  # account number or "Account name", verbatim
-    opening_balances: dict[str, tuple[date, float]] = field(default_factory=dict)  # folder id -> (date, balance)
+    opening_balances: dict[str, tuple[date, float]] = field(default_factory=dict)  # folder id -> earliest (date, balance)
+    # folder id -> every (date, balance) typed for it, oldest first
+    account_balances: dict[str, tuple[tuple[date, float], ...]] = field(default_factory=dict)
 
     def folder_account(self, folder_id: str) -> str | None:
         """``folders[folder_id]``, matched case-insensitively.
@@ -248,6 +263,22 @@ class AccountConfig:
         :meth:`folder_account` for why case-insensitive matching matters here.
         """
         return _lookup_ci(self.opening_balances, folder_id)
+
+
+def _parse_dated_balance(item: Any) -> tuple[tuple[date, float] | None, str | None]:
+    """``((date, balance), None)`` from one accounts.json entry, or ``(None, what's wrong)``."""
+    if not isinstance(item, dict):
+        return None, "must be an object with 'date' and 'balance'"
+    day: date | None = None
+    if isinstance(item.get("date"), str):
+        try:
+            day = date.fromisoformat(item["date"].strip())
+        except ValueError:
+            day = None
+    balance = item.get("balance")
+    if day is None or not isinstance(balance, (int, float)) or isinstance(balance, bool):
+        return None, "needs a 'date' in YYYY-MM-DD form and a numeric 'balance'"
+    return (day, float(balance)), None
 
 
 def load_account_config(base_dir: str) -> tuple[AccountConfig, list[str]]:
@@ -299,54 +330,40 @@ def load_account_config(base_dir: str) -> tuple[AccountConfig, list[str]]:
         warnings.append(f"{ACCOUNT_CONFIG_FILENAME}: 'ignore' must be a list of account numbers/names; ignoring")
 
     opening_balances_raw = raw.get("opening_balances", {})
-    opening_balances: dict[str, tuple[date, float]] = {}
+    account_balances: dict[str, tuple[tuple[date, float], ...]] = {}
     if isinstance(opening_balances_raw, dict):
         for folder, entry in opening_balances_raw.items():
             if not isinstance(folder, str):
                 warnings.append(f"{ACCOUNT_CONFIG_FILENAME}: skipped invalid opening_balances entry {folder!r}")
                 continue
-            if not isinstance(entry, dict):
-                warnings.append(
-                    f"{ACCOUNT_CONFIG_FILENAME}: opening_balances['{folder}'] must be an object "
-                    "with 'date' and 'balance'; ignoring"
-                )
-                continue
-            entry_date_raw = entry.get("date")
-            balance_raw = entry.get("balance")
-            entry_date: date | None = None
-            if isinstance(entry_date_raw, str):
-                try:
-                    entry_date = date.fromisoformat(entry_date_raw.strip())
-                except ValueError:
-                    entry_date = None
-            balance_valid = isinstance(balance_raw, (int, float)) and not isinstance(balance_raw, bool)
-            if entry_date is None or not balance_valid:
-                warnings.append(
-                    f"{ACCOUNT_CONFIG_FILENAME}: opening_balances['{folder}'] needs a 'date' in YYYY-MM-DD "
-                    "form and a numeric 'balance'; ignoring"
-                )
-                continue
-            opening_balances[folder] = (entry_date, float(balance_raw))
+            dated: dict[date, float] = {}
+            for item in entry if isinstance(entry, list) else [entry]:
+                balance, problem = _parse_dated_balance(item)
+                if balance is None:
+                    warnings.append(f"{ACCOUNT_CONFIG_FILENAME}: opening_balances['{folder}'] {problem}; ignoring")
+                else:
+                    dated[balance[0]] = balance[1]
+            if dated:
+                account_balances[folder] = tuple(sorted(dated.items()))
     elif "opening_balances" in raw:
         warnings.append(
             f"{ACCOUNT_CONFIG_FILENAME}: 'opening_balances' must pair each folder name with a "
             "date and a balance; this entry was ignored"
         )
 
-    unknown_keys = set(raw) - {"folders", "ignore", "opening_balances"}
+    # default_account / default_range moved to data/config.json long ago; a
+    # leftover copy here changes nothing, so it isn't worth a notice.
+    unknown_keys = set(raw) - {"folders", "ignore", "opening_balances", "default_account", "default_range"}
     if unknown_keys:
         message = f"{ACCOUNT_CONFIG_FILENAME}: ignoring unknown key(s) {', '.join(sorted(unknown_keys))}"
-        if unknown_keys & {"default_account", "default_range"}:
-            # A pre-config.json accounts.json: point at where these moved
-            # instead of just silently dropping them.
-            message += " (these settings now live in data/config.json, which the app manages itself)"
         warnings.append(message)
 
     return (
         AccountConfig(
             folders=folders,
             ignore=ignore,
-            opening_balances=opening_balances,
+            opening_balances={folder: balances[0] for folder, balances in account_balances.items()},
+            account_balances=account_balances,
         ),
         warnings,
     )
@@ -684,6 +701,7 @@ class AccountRegistry:
                         position_paths=position_paths,
                         account_number=resolved_number,
                         opening_balance=config.opening_balance(account_dir.id),
+                        account_balances=_lookup_ci(config.account_balances, account_dir.id) or (),
                     )
                 except ValueError as error:
                     warnings.append(f"account '{account_dir.id}': {error}")
@@ -735,6 +753,14 @@ class AccountRegistry:
                     except ValueError as error:
                         warnings.append(f"account '{account_id}': {error}")
 
+            known_ids = {account_id.lower() for account_id in accounts} | {d.id.lower() for d in account_dirs}
+            for folder in config.opening_balances:
+                if folder.lower() not in known_ids:
+                    warnings.append(
+                        f"{ACCOUNT_CONFIG_FILENAME}: the opening balance for '{folder}' is not used, because no "
+                        "account folder has that name"
+                    )
+
             self._accounts = accounts
             self._build_warnings = warnings
             self._stamp = stamp
@@ -784,7 +810,10 @@ class AccountRegistry:
             if not any(dashboard.live_prices_expired() for dashboard in dashboards):
                 return
             quoted_at = time.monotonic()
-            tickers = sorted({ticker for dashboard in dashboards for ticker in dashboard.live_quote_tickers()})
+            tickers = sorted(
+                {ticker for dashboard in dashboards for ticker in dashboard.live_quote_tickers()}
+                | set(BENCHMARK_TICKERS)
+            )
             prices, warnings = marketdata.get_last_prices(tickers)
             batch = LiveQuoteBatch({ticker: prices.get(ticker) for ticker in tickers}, tuple(warnings), quoted_at)
             for dashboard in dashboards:
@@ -798,7 +827,11 @@ class AccountRegistry:
             payload = self._build_combined(filters)
         else:
             payload = self.get(account_id).build(filters)
-            payload["meta"] = {**payload["meta"], "account_id": account_id}
+            payload["meta"] = {
+                **payload["meta"],
+                "account_id": account_id,
+                "settings_warnings": list(self._build_warnings),
+            }
         payload["realized_gains"] = self._realized_gains(None if combined else account_id)
         if combined:
             return payload
@@ -829,6 +862,10 @@ class AccountRegistry:
                     [other.get("csp_to_enter") for aid, other in others.items() if aid != account_id]
                 ),
                 **(payload.get("csp_to_enter") or {}),
+            }
+            payload["support_risk"] = {
+                **_combine_support_risk([other.get("support_risk") for aid, other in others.items() if aid != account_id]),
+                **(payload.get("support_risk") or {}),
             }
 
         return payload
@@ -954,6 +991,7 @@ class AccountRegistry:
         combined_trade_log = _combine_trade_log(payloads)
         combined_hedges = _combine_open_hedges(payloads)
         combined_csp_to_enter = _combine_csp_to_enter([p.get("csp_to_enter") for p in payloads.values()])
+        combined_support_risk = _combine_support_risk([p.get("support_risk") for p in payloads.values()])
         combined_wheel_targets = _combine_wheel_targets(payloads, combined_csp_to_enter)
         combined_open_positions = _combine_open_positions(payloads)
         # Each Open positions row carries its wheel's banner Gap to Target
@@ -1007,6 +1045,7 @@ class AccountRegistry:
             "tickers": _combine_tickers(payloads),
             "capital_series": capital_series,
             "pnl_series": _combine_pnl_series(payloads),
+            "pnl_history": pnlhistory.combine_pnl_history([p.get("pnl_history") for p in payloads.values()]),
             "ppd_series": _combine_ppd_series(payloads, combined_portfolio),
             "cash_flow": _combine_cash_flow(payloads, capital_series),
             "period_pl": {
@@ -1017,6 +1056,7 @@ class AccountRegistry:
             "reconciliation": _combine_reconciliation(payloads),
             "net_worth": net_worth,
             "benchmark": combined_benchmark,
+            "account_return": _combine_account_return(payloads),
             "wheel_return": combined_wheel_return,
             "trade_log": combined_trade_log,
             "open_hedges": combined_hedges,
@@ -1028,6 +1068,7 @@ class AccountRegistry:
             "cc_candidates": combined_cc_candidates,
             "csp_candidates": combined_csp_candidates,
             "csp_to_enter": combined_csp_to_enter,
+            "support_risk": combined_support_risk,
             "earnings_in_view": combined_earnings,
             "assignment_risk": assignment_mod.assignment_risk(combined_open_positions, net_worth),
             "expiration_calendar": expiration_mod.expiration_calendar(
@@ -1070,6 +1111,9 @@ def _combine_meta(
         "parse_warnings": [f"[{account_id}] {w}" for account_id, p in payloads.items() for w in p["meta"]["parse_warnings"]],
         "engine_warnings": [f"[{account_id}] {w}" for account_id, p in payloads.items() for w in p["meta"]["engine_warnings"]]
         + [f"[registry] {w}" for w in registry_warnings],
+        "market_data_warnings": list(
+            dict.fromkeys(w for meta in metas for w in meta.get("market_data_warnings") or [])
+        ),
         "unmatched_closes": [
             {**item, "account_id": account_id} for account_id, p in payloads.items() for item in p["meta"]["unmatched_closes"]
         ],
@@ -1131,6 +1175,17 @@ def _combine_open_hedges(payloads: dict[str, dict]) -> list[dict]:
             )
     hedges.sort(key=lambda hedge: hedge["days_to_expiry"])
     return hedges
+
+
+def _combine_support_risk(maps: Sequence[dict[str, dict] | None]) -> dict[str, dict]:
+    """One support warning per ticker across accounts. Every account reads the
+    same daily price history for a ticker, so the entries agree; the first
+    one wins, as a whole entry, so no ticker can show two values."""
+    combined: dict[str, dict] = {}
+    for entries in maps:
+        for ticker, entry in (entries or {}).items():
+            combined.setdefault(ticker, entry)
+    return combined
 
 
 def _combine_csp_to_enter(maps: Sequence[dict[str, dict] | None]) -> dict[str, dict]:
@@ -1285,10 +1340,26 @@ def _combine_tickers(payloads: dict[str, dict]) -> list[dict]:
     return combined
 
 
+def _carried_forward(points: list[dict], last_day: str) -> list[dict]:
+    """``points`` plus one copy of the last one for each day to ``last_day``.
+
+    Accounts are exported on different days. After its last record an account
+    still holds what it held, so its capital carries on instead of dropping to
+    $0 (an account that really closed out ends on a $0 point, carried as $0).
+    """
+    if not points:
+        return points
+    last = points[-1]
+    first_missing = date.fromisoformat(last["date"]).toordinal() + 1
+    end = date.fromisoformat(last_day).toordinal()
+    return points + [{**last, "date": date.fromordinal(day).isoformat()} for day in range(first_missing, end + 1)]
+
+
 def _combine_capital_series(payloads: dict[str, dict]) -> list[dict]:
     buckets: dict[str, dict[str, float]] = {}
+    last_day = max((p["capital_series"][-1]["date"] for p in payloads.values() if p["capital_series"]), default="")
     for payload in payloads.values():
-        for point in payload["capital_series"]:
+        for point in _carried_forward(payload["capital_series"], last_day):
             bucket = buckets.setdefault(
                 point["date"],
                 {"put": 0.0, "stock": 0.0, "call": 0.0, "long": 0.0, "spread": 0.0, "idle_stock": 0.0, "call_stock": 0.0},
@@ -1407,77 +1478,65 @@ def _combine_ppd_series(payloads: dict[str, dict], combined_portfolio: dict[str,
     P/L summed across accounts; the running denominator uses the combined
     ``first_date`` so the last point matches the Combined Profit-Per-Day tile.
     """
-    first = combined_portfolio.get("first_date")
     last = combined_portfolio.get("last_date")
     wheel_pnl = _combine_wheel_pnl_series(payloads)
-    if not wheel_pnl or not first or not last:
+    if not wheel_pnl or not last:
         return []
-    return weekly_ppd_series(wheel_pnl, date.fromisoformat(first), date.fromisoformat(last))
+    return weekly_ppd_series(
+        wheel_pnl,
+        day_intervals_from_iso(combined_portfolio.get("wheel_open_intervals", [])),
+        date.fromisoformat(last),
+    )
+
+
+# Additive cash columns of a cash-flow row (`wheel.cashflow._CashBucket`);
+# `net_cash_flow` is re-derived from the first three, never summed.
+_CASH_FLOW_SUM_FIELDS = ("gross_credits", "gross_debits", "fees", "option_cash_flow", "dividends", "account_charges")
 
 
 def _combine_cash_flow(payloads: dict[str, dict], capital_series: list[dict]) -> dict[str, Any]:
-    """Sum every account's monthly credits/debits/fees by calendar month, then
+    """Sum every account's monthly (and weekly) cash columns by period, then
     recompute average collateral and monthly yield from the already-combined
     ``capital_series`` -- never by averaging each account's own monthly yield
     %, which would weight a small account the same as a large one. Same
     principle ``_combine_portfolio`` applies to ROI/ROC, one level down.
     """
-    buckets: dict[str, dict[str, float]] = {}
-    for payload in payloads.values():
-        for row in payload["cash_flow"]["months"]:
-            bucket = buckets.setdefault(
-                row["period"], {"year": row["year"], "month": row["month"], "credits": 0.0, "debits": 0.0, "fees": 0.0}
-            )
-            bucket["credits"] += row["gross_credits"]
-            bucket["debits"] += row["gross_debits"]
-            bucket["fees"] += row["fees"]
 
-    # Weekly rows (for the cash-flow-vs-wheel gap chart) combine the same way
-    # -- sum credits/debits/fees per ISO week -- but carry no collateral or
-    # yield-%, so there is nothing here to recompute from capital_series.
-    week_buckets: dict[str, dict[str, float]] = {}
-    for payload in payloads.values():
-        for row in payload["cash_flow"].get("weeks", []):
-            week_bucket = week_buckets.setdefault(
-                row["period"],
-                {"week_start": row["week_start"], "week_end": row["week_end"], "credits": 0.0, "debits": 0.0, "fees": 0.0},
-            )
-            week_bucket["credits"] += row["gross_credits"]
-            week_bucket["debits"] += row["gross_debits"]
-            week_bucket["fees"] += row["fees"]
+    def summed(rows_by_account, identity) -> dict[str, dict[str, Any]]:
+        buckets: dict[str, dict[str, Any]] = {}
+        for rows in rows_by_account:
+            for row in rows:
+                bucket = buckets.setdefault(
+                    row["period"], {**{key: row[key] for key in identity}, **dict.fromkeys(_CASH_FLOW_SUM_FIELDS, 0.0)}
+                )
+                for key in _CASH_FLOW_SUM_FIELDS:
+                    bucket[key] += row[key]
+        return buckets
 
-    week_rows: list[dict] = []
-    for period in sorted(week_buckets):
-        week_bucket = week_buckets[period]
-        net = week_bucket["credits"] - week_bucket["debits"] - week_bucket["fees"]
-        week_rows.append(
-            {
-                "period": period,
-                "week_start": week_bucket["week_start"],
-                "week_end": week_bucket["week_end"],
-                "gross_credits": round(week_bucket["credits"], 2),
-                "gross_debits": round(week_bucket["debits"], 2),
-                "fees": round(week_bucket["fees"], 2),
-                "net_cash_flow": round(net, 2),
-            }
-        )
+    def cash_fields(bucket: dict[str, Any]) -> dict[str, float]:
+        cash = {key: round(bucket[key], 2) for key in _CASH_FLOW_SUM_FIELDS}
+        cash["net_cash_flow"] = round(bucket["gross_credits"] - bucket["gross_debits"] - bucket["fees"], 2)
+        return cash
 
+    week_buckets = summed((p["cash_flow"].get("weeks", []) for p in payloads.values()), ("week_start", "week_end"))
+    week_rows = [
+        {"period": period, "week_start": b["week_start"], "week_end": b["week_end"], **cash_fields(b)}
+        for period, b in sorted(week_buckets.items())
+    ]
+
+    month_buckets = summed((p["cash_flow"]["months"] for p in payloads.values()), ("year", "month"))
     capital_points = [(date.fromisoformat(point["date"]), point["total"]) for point in capital_series]
 
     rows: list[dict] = []
-    for period in sorted(buckets):
-        bucket = buckets[period]
+    for period, bucket in sorted(month_buckets.items()):
         avg_collateral = cf.month_average_collateral(capital_points, bucket["year"], bucket["month"])
-        net = bucket["credits"] - bucket["debits"] - bucket["fees"]
+        net = bucket["gross_credits"] - bucket["gross_debits"] - bucket["fees"]
         rows.append(
             {
                 "year": bucket["year"],
                 "month": bucket["month"],
                 "period": period,
-                "gross_credits": round(bucket["credits"], 2),
-                "gross_debits": round(bucket["debits"], 2),
-                "fees": round(bucket["fees"], 2),
-                "net_cash_flow": round(net, 2),
+                **cash_fields(bucket),
                 "avg_collateral": round(avg_collateral, 2),
                 "monthly_yield_pct": round(100.0 * net / avg_collateral, 4) if avg_collateral > 1e-9 else None,
             }
@@ -1537,6 +1596,18 @@ def _combine_wheel_state(payloads: dict[str, dict]) -> dict[str, Any]:
     }
 
 
+def _combine_option_books(books: list[dict[str, dict[str, float]]]) -> dict[str, dict[str, float]]:
+    """Field-by-field sum of each account's (cent-rounded) option books."""
+    names = {name for book in books for name in book}
+    return {
+        name: {
+            key: round(sum((book.get(name) or {}).get(key) or 0.0 for book in books), 2)
+            for key in {k for book in books for k in (book.get(name) or {})}
+        }
+        for name in sorted(names)
+    }
+
+
 def _combine_portfolio(payloads: dict[str, dict], capital_series: list[dict]) -> dict[str, Any]:
     portfolios = [payload["portfolio"] for payload in payloads.values()]
     first_dates = [p["first_date"] for p in portfolios if p["first_date"]]
@@ -1554,6 +1625,15 @@ def _combine_portfolio(payloads: dict[str, dict], capital_series: list[dict]) ->
         "wheel_option_realized_pl": sum(p.get("wheel_option_realized_pl", p["option_realized_pl"]) for p in portfolios),
         "wheel_core_realized_pl": sum(p["wheel_core_realized_pl"] for p in portfolios),
         "hedge_realized_pl": sum(p["hedge_realized_pl"] for p in portfolios),
+        "spread_realized_pl": sum(p.get("spread_realized_pl", 0.0) for p in portfolios),
+        "spread_assigned_stock_realized_pl": sum(
+            p.get("spread_assigned_stock_realized_pl", 0.0) for p in portfolios
+        ),
+        "spread_with_shares_realized_pl": sum(p.get("spread_with_shares_realized_pl", 0.0) for p in portfolios),
+        "option_realized_with_spread_shares_pl": sum(
+            p.get("option_realized_with_spread_shares_pl", p["option_realized_pl"]) for p in portfolios
+        ),
+        "option_books": _combine_option_books([p.get("option_books") or {} for p in portfolios]),
         "stock_realized_pl": sum(p["stock_realized_pl"] for p in portfolios),
         "net_realized_pl": sum(p["net_realized_pl"] for p in portfolios),
         "open_premium": sum(p["open_premium"] for p in portfolios),
@@ -1577,14 +1657,18 @@ def _combine_portfolio(payloads: dict[str, dict], capital_series: list[dict]) ->
         p.get("option_open_pl_marked", False) for p in portfolios if p.get("open_legs", 0) > 0
     )
 
-    combined["days_span"] = (
-        max((date.fromisoformat(combined["last_date"]) - date.fromisoformat(combined["first_date"])).days, 1)
-        if combined["first_date"] and combined["last_date"]
-        else 0
+    # A day counts once however many accounts had a wheel open that day, so the
+    # Combined open days are the union of every account's intervals, not a sum.
+    combined_intervals = merge_day_intervals(
+        (date.fromisoformat(first), date.fromisoformat(last))
+        for p in portfolios
+        for first, last in p.get("wheel_open_intervals", [])
     )
+    combined["wheel_open_intervals"] = [(first.isoformat(), last.isoformat()) for first, last in combined_intervals]
+    combined["open_days"] = open_day_count(combined_intervals)
     # Wheel-only numerator, matching portfolio_metrics after the is_wheel split.
     combined["profit_per_day"] = (
-        combined["wheel_option_realized_pl"] / combined["days_span"] if combined["days_span"] else 0.0
+        combined["wheel_option_realized_pl"] / combined["open_days"] if combined["open_days"] else None
     )
     decided = combined["wins"] + combined["losses"]
     combined["win_rate_pct"] = round(100.0 * combined["wins"] / decided, 2) if decided else None
@@ -1617,7 +1701,7 @@ def _combine_portfolio(payloads: dict[str, dict], capital_series: list[dict]) ->
     combined["wheel_avg_capital"] = round(avg_capital, 2)
 
     combined["roi_on_avg_wheel_pct"], combined["annualized_wheel_roc_pct"] = roi_and_annualized(
-        combined["wheel_option_realized_pl"], avg_capital, combined["days_span"]
+        combined["wheel_option_realized_pl"], avg_capital, combined["open_days"]
     )
 
     # Same figures again, narrowed to capital actually backing an open put or
@@ -1638,7 +1722,7 @@ def _combine_portfolio(payloads: dict[str, dict], capital_series: list[dict]) ->
     combined["wheel_avg_active_capital"] = round(avg_active_capital, 2)
 
     combined["roi_on_avg_active_capital_pct"], combined["annualized_active_wheel_roc_pct"] = roi_and_annualized(
-        combined["wheel_option_realized_pl"], avg_active_capital, combined["days_span"]
+        combined["wheel_option_realized_pl"], avg_active_capital, combined["open_days"]
     )
 
     # Dual-track pair, quoted against total_initial_collateral -- the sum of
@@ -1649,28 +1733,26 @@ def _combine_portfolio(payloads: dict[str, dict], capital_series: list[dict]) ->
     combined["wheel_initial_collateral"] = combined["total_initial_collateral"]
 
     combined["net_option_yield_pct"], combined["annualized_net_option_yield_pct"] = roi_and_annualized(
-        combined["wheel_option_realized_pl"], combined["total_initial_collateral"], combined["days_span"]
+        combined["wheel_option_realized_pl"], combined["total_initial_collateral"], combined["open_days"]
     )
-    total_position_pl = (
-        combined["option_realized_pl"]
-        + combined["stock_realized_pl"]
-        + combined["stock_unrealized_pl"]
-        + combined["dividends_received"]
+    position_pl = total_position_pl(
+        option_realized_pl=combined["option_realized_pl"],
+        option_open_pl=combined["option_open_pl"],
+        stock_realized_pl=combined["stock_realized_pl"],
+        stock_unrealized_pl=combined["stock_unrealized_pl"],
+        dividends_received=combined["dividends_received"],
     )
     combined["total_position_roi_pct"], combined["annualized_total_position_roi_pct"] = roi_and_annualized(
-        total_position_pl, combined["total_initial_collateral"], combined["days_span"]
+        position_pl, combined["total_initial_collateral"], combined["open_days"]
     )
     # Same five-term sum as PortfolioMetrics.mark_to_market_pl / the per-wheel
     # Trade Log tile, just over the already-combined totals above -- where the
     # whole account (every sub-account) really stands right now, not just
     # what every sub-account has already banked.
-    combined["mark_to_market_pl"] = (
-        combined["option_realized_pl"]
-        + combined["stock_realized_pl"]
-        + combined["dividends_received"]
-        + combined["stock_unrealized_pl"]
-        + combined["option_open_pl"]
-    )
+    # Each account's figure is already the sum of its wheels' cent-rounded
+    # parts (PortfolioMetrics.mark_to_market_pl), so adding the accounts keeps
+    # Combined equal to the sum of every wheel to the cent.
+    combined["mark_to_market_pl"] = sum(p["mark_to_market_pl"] for p in portfolios)
 
     for money_key in (
         "premium_received",
@@ -1679,6 +1761,10 @@ def _combine_portfolio(payloads: dict[str, dict], capital_series: list[dict]) ->
         "wheel_option_realized_pl",
         "wheel_core_realized_pl",
         "hedge_realized_pl",
+        "spread_realized_pl",
+        "spread_assigned_stock_realized_pl",
+        "spread_with_shares_realized_pl",
+        "option_realized_with_spread_shares_pl",
         "stock_realized_pl",
         "net_realized_pl",
         "open_premium",
@@ -1691,7 +1777,8 @@ def _combine_portfolio(payloads: dict[str, dict], capital_series: list[dict]) ->
         "mark_to_market_pl",
         "profit_per_day",
     ):
-        combined[money_key] = round(combined[money_key], 2)
+        if combined[money_key] is not None:  # profit_per_day is None with no open wheel day
+            combined[money_key] = round(combined[money_key], 2)
 
     return combined
 
@@ -1785,6 +1872,86 @@ def _forward_fill_at(points: list[tuple[date, float]], as_of: date) -> float | N
     return value
 
 
+def _round_or_none(figure: float | None) -> float | None:
+    return round(figure, 2) if figure is not None else None
+
+
+def _pool_account_events(
+    payloads: dict[str, dict], results: Sequence[tuple[str, dict]]
+) -> list[bm.CashFlowEvent]:
+    """Every account's opening value and later money moves in one list.
+    ``results``: ``(account_id, payload with cash_flow_events)`` for the
+    accounts in the total."""
+    # Money moved between two accounts that are both already in the total never
+    # entered or left it. Dropped by the account the row names, not by pairing
+    # the two sides: the other account's export may end before the transfer.
+    # Before the other account's opening balance the row does count, since that
+    # balance is where the money comes back in.
+    joined_on = {
+        (payloads[account_id].get("net_worth") or {}).get("account_number"): min(
+            event["date"] for event in account_payload["cash_flow_events"]
+        )
+        for account_id, account_payload in results
+    }
+
+    def _between_own_accounts(event: dict) -> bool:
+        joined = joined_on.get(bm.counterparty_account(event["label"]) or "")
+        return event["kind"] != "OPENING_BALANCE" and joined is not None and joined < event["date"]
+
+    pooled_events: list[bm.CashFlowEvent] = []
+    for account_id, account_payload in results:
+        for event in account_payload["cash_flow_events"]:
+            if _between_own_accounts(event):
+                continue
+            pooled_events.append(
+                bm.CashFlowEvent(
+                    date=date.fromisoformat(event["date"]),
+                    amount=event["amount"],
+                    label=f"[{account_id}] {event['label']}",
+                    source=account_id,
+                    kind=event["kind"],
+                )
+            )
+    return pooled_events
+
+
+def _combine_account_return(payloads: dict[str, dict]) -> dict[str, Any]:
+    """The whole-account return for all accounts together over the selected
+    range (``Dashboard._build_account_return``). One account with no value on
+    file at the range's edge makes the range unavailable: a total that quietly
+    left that account out would be some other set of accounts' return."""
+    entries = {
+        account_id: payload["account_return"]
+        for account_id, payload in payloads.items()
+        if payload.get("account_return")
+    }
+
+    def pooled(results: list[tuple[str, dict]], range_selected: bool) -> dict[str, Any]:
+        combined = bm.account_return(
+            _pool_account_events(payloads, results),
+            sum(entry["end_value"] for _, entry in results),
+            max(date.fromisoformat(entry["as_of"]) for _, entry in results),
+            range_selected=range_selected,
+        )
+        combined["accounts_counted"] = len(results)
+        combined["start_sources"] = sorted({source for _, entry in results for source in entry["start_sources"]})
+        return combined
+
+    missing = {a: e["missing_value_on"] for a, e in entries.items() if e.get("missing_value_on")}
+    measured = [(a, e) for a, e in entries.items() if e["available"]]
+    whole = [(a, e["since_first_value"]) for a, e in entries.items() if (e.get("since_first_value") or {}).get("available")]
+    since_first_value = pooled(whole, False) if whole else None
+    if measured and not missing:
+        return {**pooled(measured, measured[0][1]["range_selected"]), "since_first_value": since_first_value}
+    return {
+        "available": False,
+        "range_selected": bool(missing),
+        "missing_value_on": min(missing.values()) if missing else None,
+        "missing_accounts": sorted(missing),
+        "since_first_value": since_first_value,
+    }
+
+
 def _combine_benchmark(payloads: dict[str, dict]) -> dict[str, Any]:
     entries = [(account_id, payload["benchmark"]) for account_id, payload in payloads.items()]
     warnings = [f"[{account_id}] {w}" for account_id, benchmark_payload in entries for w in benchmark_payload["warnings"]]
@@ -1796,20 +1963,9 @@ def _combine_benchmark(payloads: dict[str, dict]) -> dict[str, Any]:
             "warnings": warnings or ["no account has enough snapshots yet for a benchmark comparison"],
         }
 
-    pooled_events: list[bm.CashFlowEvent] = []
-    for account_id, benchmark_payload in available:
-        for event in benchmark_payload["cash_flow_events"]:
-            pooled_events.append(
-                bm.CashFlowEvent(
-                    date=date.fromisoformat(event["date"]),
-                    amount=event["amount"],
-                    label=f"[{account_id}] {event['label']}",
-                    source=account_id,
-                    kind=event["kind"],
-                )
-            )
-
     as_of = max(date.fromisoformat(benchmark_payload["as_of"]) for _, benchmark_payload in available)
+    pooled_events = _pool_account_events(payloads, available)
+    start = min(event.date for event in pooled_events)
     actual_terminal_value = sum(benchmark_payload["actual"]["terminal_value"] for _, benchmark_payload in available)
 
     # Every index each account replayed (SPY first). Each account's `benchmarks`
@@ -1840,6 +1996,7 @@ def _combine_benchmark(payloads: dict[str, dict]) -> dict[str, Any]:
                 "xirr_pct": round(index_result.benchmark_xirr_pct, 2)
                 if index_result.benchmark_xirr_pct is not None
                 else None,
+                "return_pct": _round_or_none(bm.headline_return(index_result.benchmark_xirr_pct, start, as_of)[0]),
                 "value_added": round(index_result.value_added, 2)
                 if index_result.value_added is not None
                 else None,
@@ -1848,6 +2005,8 @@ def _combine_benchmark(payloads: dict[str, dict]) -> dict[str, Any]:
 
     benchmark_terminal_value = _index_terminal(index_names[0]) if index_names else None
     result = bm.compare_to_benchmark(pooled_events, actual_terminal_value, benchmark_terminal_value, as_of)
+
+    return_pct, annualized = bm.headline_return(result.actual_xirr_pct, start, as_of)
 
     # Each account's own series only has a point on the dates *it* happened to
     # snapshot -- summing by exact date match would silently drop (or
@@ -1871,15 +2030,17 @@ def _combine_benchmark(payloads: dict[str, dict]) -> dict[str, Any]:
     series = []
     for day in all_dates:
         actual_total = 0.0
-        actual_known = False
+        accounts_counted = 0
         for account_id, _ in available:
             actual_value = _forward_fill_at(actual_by_account[account_id], day)
             if actual_value is not None:
                 actual_total += actual_value
-                actual_known = True
-        if not actual_known:
+                accounts_counted += 1
+        if not accounts_counted:
             continue
         point = {"as_of": day.isoformat(), "actual_value": round(actual_total, 2)}
+        # The line jumps when an account's first record joins; say how many are in.
+        point["accounts_counted"], point["accounts_total"] = accounts_counted, len(available)
         for name in index_names:
             total = 0.0
             known = True
@@ -1900,9 +2061,12 @@ def _combine_benchmark(payloads: dict[str, dict]) -> dict[str, Any]:
             {"date": event.date.isoformat(), "amount": round(event.amount, 2), "label": event.label, "kind": event.kind}
             for event in sorted(pooled_events, key=lambda event: event.date)
         ],
+        "period_start": start.isoformat(),
         "actual": {
             "terminal_value": round(actual_terminal_value, 2),
             "xirr_pct": round(result.actual_xirr_pct, 2) if result.actual_xirr_pct is not None else None,
+            "return_pct": _round_or_none(return_pct),
+            "return_annualized": annualized,
         },
         "benchmark": benchmark_entries[0] if benchmark_entries else {"name": "SPY", "terminal_value": None, "xirr_pct": None},
         "benchmarks": benchmark_entries,
@@ -1952,12 +2116,17 @@ def _combine_wheel_return(payloads: dict[str, dict]) -> dict[str, Any]:
             + ["combined wheel cash flows don't yet have enough sign variation (money in AND money out) to solve for a rate"],
         }
 
+    start = min(event.date for event in pooled_events)
+    return_pct, annualized = bm.headline_return(result.actual_xirr_pct, start, as_of)
     return {
         "available": True,
         "warnings": warnings,
         "as_of": as_of.isoformat(),
+        "period_start": start.isoformat(),
         "terminal_value": round(terminal_value, 2),
         "xirr_pct": round(result.actual_xirr_pct, 2),
+        "return_pct": _round_or_none(return_pct),
+        "return_annualized": annualized,
         "cash_flow_events": [
             {"date": event.date.isoformat(), "amount": round(event.amount, 2), "label": event.label}
             for event in sorted(pooled_events, key=lambda event: event.date)

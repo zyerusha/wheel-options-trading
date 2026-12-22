@@ -249,6 +249,23 @@ class OptionLeg:
         return max(still_open, 0.0)
 
 
+def _stock_cash_per_share(row: Transaction, shares: float) -> float | None:
+    """What one share actually cost (a buy) or paid out (a sale): the row's
+    own cash ``Amount`` per share, which already carries its commission and
+    fees (e.g. the SEC fee on a sale) and the exact fill, since the broker
+    rounds the displayed Price to the cent (NRO sold at $3.1265 shows $3.13).
+    Only a row with no Amount falls back to Price adjusted by its own fees.
+    None when neither is on the row."""
+    if not shares:
+        return None
+    if row.amount:
+        return abs(row.amount) / shares
+    if row.price is None:
+        return None
+    fee_per_share = row.total_fees / shares
+    return row.price + fee_per_share if row.action == BUY_STOCK else row.price - fee_per_share
+
+
 @dataclass
 class ShareLot:
     """A block of shares, real or synthesized from an assignment."""
@@ -264,6 +281,16 @@ class ShareLot:
     basis_known: bool = True
     remaining: float = 0.0
     disposals: list[dict] = field(default_factory=list)
+    # Commission + fees paid to buy this lot. Already inside basis_per_share
+    # (cash Amount per share); kept separately so fee totals can count it.
+    fees: float = 0.0
+    # The broker's own stock row for an assigned put. ``source`` stays
+    # PURCHASE for these, so this is what tells them from shares bought that day.
+    assignment_settlement: bool = False
+
+    @property
+    def from_put_assignment(self) -> bool:
+        return self.source == FROM_PUT_ASSIGNMENT or self.assignment_settlement
 
     def __post_init__(self) -> None:
         if not self.remaining:
@@ -708,8 +735,10 @@ class WheelEngine:
 
         if row.action == BUY_STOCK:
             shares = abs(row.contracts)
-            basis = row.price if row.price is not None else (abs(row.amount) / shares if shares else None)
-            self._add_share_lot(cycle, underlying, row.event_date, shares, basis, FROM_PURCHASE, synthetic=False)
+            basis = _stock_cash_per_share(row, shares)
+            lot = self._add_share_lot(cycle, underlying, row.event_date, shares, basis, FROM_PURCHASE, synthetic=False)
+            lot.fees = row.total_fees
+            lot.assignment_settlement = row.assignment_settlement
             return None
 
         if not row.is_option:
@@ -790,8 +819,8 @@ class WheelEngine:
     def _apply_close(self, underlying: str, row: Transaction) -> list[dict]:
         if row.action == SELL_STOCK:
             shares = abs(row.contracts)
-            proceeds = row.price if row.price is not None else (abs(row.amount) / shares if shares else 0.0)
-            self._dispose_shares(underlying, row.event_date, shares, proceeds, synthetic=False)
+            proceeds = _stock_cash_per_share(row, shares) or 0.0
+            self._dispose_shares(underlying, row.event_date, shares, proceeds, synthetic=False, fees=row.total_fees)
             return []
 
         if not row.is_option:
@@ -1082,18 +1111,19 @@ class WheelEngine:
         price: float,
         synthetic: bool,
         cycle: Cycle | None = None,
+        fees: float = 0.0,
     ) -> str:
-        """Sell ``shares`` FIFO, recording realized stock P/L where basis is known.
+        """Sell ``shares`` strictly FIFO (oldest lot first), recording
+        realized stock P/L where basis is known.
 
-        Exception: when one open lot's remaining size exactly matches the
-        shares being disposed, that lot is closed outright ahead of the FIFO
-        order instead of splitting the sale across it and an older lot. A
-        covered call covers a whole round lot (100 shares = 1 contract); when
-        a lot of that exact size is sitting open, an assignment reads as
-        "that lot, called away," not a few shares skimmed off two different
-        purchases. Ties (more than one lot the exact size) still resolve
-        oldest-first, keeping this a narrow exception to FIFO rather than a
-        general specific-lot scheme.
+        FIFO is the one lot policy for every disposal -- a sale, a partial
+        sale, or a call assignment -- because it is the broker's default
+        (Fidelity's for stocks), so realized vs unrealized stock P&L matches
+        the broker's own lots, and because CC TO EXIT and lot-level option
+        cash already assume open calls cover the oldest shares. A disposal
+        larger than every tracked lot books the shortfall as a basis-unknown
+        pre-history lot; every tracked lot is then consumed in full, so the
+        order between them doesn't matter.
         """
         lots = [lot for lot in self._share_lots.get(underlying, []) if lot.remaining > 1e-9]
         available = sum(lot.remaining for lot in lots)
@@ -1116,10 +1146,6 @@ class WheelEngine:
             )
             lots.append(lot)
 
-        exact = next((lot for lot in lots if abs(lot.remaining - shares) < 1e-6), None)
-        if exact is not None:
-            lots = [exact] + [lot for lot in lots if lot is not exact]
-
         remaining = shares
         realized = 0.0
         basis_unknown = 0.0
@@ -1141,13 +1167,16 @@ class WheelEngine:
                     "realized": (price - lot.basis_per_share) * take if lot.basis_per_share is not None else 0.0,
                     "basis_known": lot.basis_known,
                     "synthetic": synthetic,
+                    # This lot's share of the sale's commission + fees (already
+                    # netted out of `price`), split by shares taken.
+                    "fees": fees * take / shares if shares else 0.0,
                 }
             )
             remaining -= take
 
         note = (
-            f"sold {shares:g} shares at ${price:g} each, a gain or loss of ${realized:,.2f} "
-            f"against what they cost"
+            f"sold {shares:g} shares for ${price:,.2f} each after fees, a gain or loss of "
+            f"${realized:,.2f} against what they cost"
         )
         if basis_unknown:
             note += (

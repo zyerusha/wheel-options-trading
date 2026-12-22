@@ -6,13 +6,13 @@ All network access is Yahoo Finance over stdlib `urllib` in `wheel/marketdata.py
 
 | Function | Returns | Cache |
 |---|---|---|
-| `get_price_series(ticker, ..., local_only, require_ranges)` | daily `PricePoint`s (close, high, low, volume) | `data/prices/<TICKER>.csv` (SPY: `data/spy_daily_closes.csv`), stale after 1 session; in-process memo per day |
+| `get_price_series(ticker, ..., local_only, require_ranges)` | daily `PricePoint`s (close, high, low, volume) | `data/prices/<TICKER>.csv` (SPY: `data/spy_daily_closes.csv`), stale once a newer session has closed (default `max_age_days=0`) or when its last bar was written before that day's close; in-process memo per session |
 | `get_last_prices(tickers)` | live prices, one batched call | memory only (`_LIVE_PRICE_TTL_SECONDS` = 15 in `api.py`) |
 | `get_fundamentals(...)` | market cap, 10-day volume, security type, next earnings | `data/fundamentals_cache.json`, 14 days (earnings in the past: retry daily) |
 | `get_option_expirations(...)` | listed expirations (`has_weekly_options`) | `data/option_expirations_cache.json`, 21 days |
 | `fetch_yahoo_option_chain` + `parse_yahoo_option_chain` | `OptionChainSnapshot` of `OptionContractQuote`s (bid, ask, IV, OI, volume) | memory only (`Dashboard._option_chains`, keyed by ticker and date) |
 
-Helpers: `price_on_or_before` (weekend/holiday -> prior close), `yahoo_symbol`.
+Helpers: `price_on_or_before` (weekend/holiday -> prior close), `yahoo_symbol`, `stable_nav` (fixed $1.00 price of a listed government money-market fund, since Yahoo keeps only about a month of closes; off if any fetched close differs).
 
 Overrides: `data/earnings.json` and `data/fundamentals.json` (`wheel/reference.py` `load_earnings`, `load_fundamentals`) win per field over fetched data. `reference.SECTOR` is a hand-maintained map; unmapped = `None`, never guessed.
 
@@ -22,6 +22,12 @@ Overrides: `data/earnings.json` and `data/fundamentals.json` (`wheel/reference.p
 - One ticker failing never affects another.
 - `local_only=True` never touches the network.
 - Missing market data produces `None` / an UNVERIFIED or NO QUALIFYING result with a reason. Never a stale, zero, or invented value.
+
+## Market clock
+
+- "Has today's session closed?" is decided on US/Eastern wall time (`_eastern_now`, `_to_eastern`: UTC with the US daylight-saving rule, since the project is stdlib-only and Windows has no tz database), never the machine's local clock. Close = 4pm Eastern (`_MARKET_CLOSE_EASTERN_HOUR`). `latest_completed_session()` is the newest session whose close is final.
+- A cache whose last bar was written before that bar's 4pm Eastern close holds an intraday price (`_cache_ends_mid_session`, judged from the file's write time) and is refetched once that session has closed. Until Dec 2026 such a bar was treated as that day's close until a later session made the file stale (108 cache files ended on one; AVAV Dec 18: written 3:28pm Eastern, $136.695 cached, $137.33 real close).
+- Market holidays are not modelled: at worst one redundant fetch per holiday per process.
 
 ## Two clocks in a chain
 

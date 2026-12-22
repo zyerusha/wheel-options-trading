@@ -498,6 +498,7 @@ class TestWheelVsDirectionalCardSelection(unittest.TestCase):
         dashboard._cycle_metrics_cache = {}
         # No real share counts: every wheel's shares are the ones its own lots trace.
         dashboard._net_worth = {"available": False}
+        dashboard._profit_target_resistance = lambda untracked: {}
         return dashboard
 
     def test_wheel_card_is_unchanged_directional_card_is_added(self):

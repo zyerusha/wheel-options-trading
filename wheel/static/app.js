@@ -60,6 +60,7 @@ const state = {
   // How the capital chart expresses its bands: 'value' (dollars) or 'share' (%
   // of the day's total). A view of one chart, not a filter -- it changes no data.
   capitalMode: 'value',
+  capitalScale: 'linear',
   // Row order for the Wheel timelines chart: 'time' (by start date, newest wheel
   // on top -- the default, the account's recent history first) or 'ticker' (A-Z,
   // a ticker's cycles together, best for lookup). View-only, changes no data.
@@ -155,6 +156,7 @@ function buildConfigSnapshot() {
     dateEnd: state.end,
     tickers: [...state.tickers],
     capitalMode: state.capitalMode,
+    capitalScale: state.capitalScale,
     timelineSort: state.timelineSort,
     periodPlGranularity: state.periodPlGranularity,
     expCalGrain: state.expCalGrain,
@@ -230,6 +232,7 @@ function applyConfigSnapshot(cfg) {
   // never restored -- status filtering moved to the three per-chart
   // dropdowns, which always start at "all" on a fresh load.
   if (cfg.capitalMode === 'value' || cfg.capitalMode === 'share') state.capitalMode = cfg.capitalMode;
+  if (cfg.capitalScale === 'linear' || cfg.capitalScale === 'log') state.capitalScale = cfg.capitalScale;
   if (cfg.timelineSort === 'time' || cfg.timelineSort === 'ticker') state.timelineSort = cfg.timelineSort;
   if (cfg.periodPlGranularity === 'month' || cfg.periodPlGranularity === 'week') {
     state.periodPlGranularity = cfg.periodPlGranularity;
@@ -275,6 +278,8 @@ function applyConfigSnapshot(cfg) {
 function syncViewControlsFromState() {
   const capBtn = $('capital-mode');
   if (capBtn) capBtn.setAttribute('aria-pressed', state.capitalMode === 'share' ? 'true' : 'false');
+  const scaleBtn = $('capital-scale');
+  if (scaleBtn) scaleBtn.setAttribute('aria-pressed', state.capitalScale === 'log' ? 'true' : 'false');
 
   const timelineBtn = $('timeline-sort');
   if (timelineBtn) {
@@ -429,10 +434,33 @@ function tradingViewOptionSymbol(row) {
  */
 function wheelOptionPlFormula(row, title) {
   return formula([
-    `${title} = CSP/CC P/L + Hedge P/L (protective puts, credit-spread legs)`,
-    `= ${money(row.wheel_core_realized_pl, { cents: true })} + ${money(row.hedge_realized_pl, { cents: true })}`,
+    `${title} = Wheel P/L + Spread P/L + Hedge P/L`,
+    `= ${money(row.wheel_core_realized_pl, { cents: true })} + ${money(row.spread_realized_pl || 0, { cents: true })} + ${money(row.hedge_realized_pl, { cents: true })}`,
     `= ${money(row.option_realized_pl, { cents: true })}`,
-    '  Gross, paid-to-close and open figures cover short legs only.',
+    '  Wheel: puts and covered calls sold on their own.',
+    '  Spread: both legs of any spread opened together.',
+    '  Hedge: puts or calls bought on their own.',
+    '  Closed trades only; open options are in Mark-to-market P/L.',
+  ]);
+}
+
+/**
+ * The Performance card's Option P/L (realized) tile: the wheel's option P/L,
+ * plus the spread's total result (its option trades and the stock P/L on the
+ * shares its put assignment left the account holding), plus hedges. The stock
+ * part is also inside Stock realized P/L; it is shown here only so the
+ * spread's full result sits in one place, and is not counted twice anywhere a
+ * total adds stock P/L (Net realized P/L keeps its own option figure).
+ */
+function performanceOptionPlFormula(portfolio) {
+  return formula([
+    'Option P/L (realized) = Wheel P/L + Spreads (with their assigned shares) + Hedges',
+    `= ${money(portfolio.wheel_core_realized_pl, { cents: true })} + ${money(portfolio.spread_with_shares_realized_pl, { cents: true })} + ${money(portfolio.hedge_realized_pl, { cents: true })}`,
+    `= ${money(portfolio.option_realized_with_spread_shares_pl, { cents: true })}`,
+    '  Wheel: puts and covered calls sold on their own.',
+    '  Spreads: both legs of a spread, plus the profit or loss on the shares its put assignment left you holding.',
+    '  Hedges: puts or calls bought on their own.',
+    '  Closed trades only; open options are in Mark-to-market P/L.',
   ]);
 }
 
@@ -536,7 +564,10 @@ function renderTooltip(title, rows, formula) {
     const key = el('span', { class: 'tt-key' });
     if (row.color) {
       const swatch = el('i');
-      swatch.style.background = row.color;
+      // A dashed series shows a dashed swatch, as its line does on the chart.
+      swatch.style.background = row.dash
+        ? `repeating-linear-gradient(90deg, ${row.color} 0 3px, transparent 3px 6px)`
+        : row.color;
       key.appendChild(swatch);
     }
     key.appendChild(document.createTextNode(row.label));
@@ -1426,6 +1457,38 @@ function placeEndLabels(group, entries, anchorX, maxX) {
   }
 }
 
+// The log option's floor: days with no capital plot at this value, the bottom
+// of the chart. Dollars, so the log axis starts at $100.
+const CAPITAL_LOG_FLOOR = 100;
+
+/** Gridline values for a log axis: 1, 2 and 5 times each power of ten, from the
+ * floor up to `top`. */
+function capitalLogTicks(top) {
+  const ticks = [];
+  for (let power = 2; Math.pow(10, power) <= top; power += 1) {
+    for (const multiple of [1, 2, 5]) {
+      const value = multiple * Math.pow(10, power);
+      if (value >= CAPITAL_LOG_FLOOR && value <= top) ticks.push(value);
+    }
+  }
+  return ticks;
+}
+
+// A day this many times above the next-highest day is a one-off spike (a
+// single assignment held for a day, say). It is drawn clipped at the top of the
+// chart, labelled with its real value, so it does not flatten every other day.
+const CAPITAL_OUTLIER_RATIO = 3;
+
+/** The top of the Capital deployed axis, in dollars: the highest day that is
+ * not a one-off spike. Returns 0 when no day has any capital. */
+function capitalAxisPeak(dayTotals) {
+  const sorted = dayTotals.filter((value) => value > 0).sort((a, b) => b - a);
+  if (!sorted.length) return 0;
+  let top = 0;
+  while (top + 1 < sorted.length && sorted[top] > CAPITAL_OUTLIER_RATIO * sorted[top + 1]) top += 1;
+  return sorted[top];
+}
+
 function drawCapital(points, netWorth) {
   const svg = $('chart-capital');
   const legend = $('legend-capital');
@@ -1516,22 +1579,54 @@ function drawCapital(points, netWorth) {
   const margin = { top: 12, right: 64, bottom: 30, left: 62 };
   const width = chartWidth(svg);
   const height = 288;
-  const yMax = share ? 100 : Math.max(...points.map((p, i) => p.total + ndTopAt(i))) * 1.06 || 1;
+  const dayTops = points.map((p, i) => p.total + ndTopAt(i));
+  // The log option keeps every day on the chart, so its axis runs to the highest
+  // day; the linear axis clips a one-off spike (see capitalAxisPeak).
+  const logScale = !share && state.capitalScale === 'log';
+  const yMax = share
+    ? 100
+    : logScale
+      ? Math.max(CAPITAL_LOG_FLOOR, ...dayTops) * 1.06
+      : capitalAxisPeak(dayTops) * 1.06 || 1;
 
-  const { group, plotWidth, plotHeight, y } = frame(svg, {
+  const { group, plotWidth, plotHeight, y: yFrame } = frame(svg, {
     width,
     height,
     margin,
-    yMin: 0,
-    yMax,
+    yMin: logScale ? Math.log10(CAPITAL_LOG_FLOOR) : 0,
+    yMax: logScale ? Math.log10(yMax) : yMax,
+    grid: !logScale,
     yFormat: share ? (v) => pct(v, 0) : compactMoney,
   });
-
+  if (logScale) {
+    for (const value of capitalLogTicks(yMax)) {
+      const yPos = yFrame(Math.log10(value));
+      group.appendChild(svgEl('line', { class: 'grid-line', x1: margin.left, x2: margin.left + plotWidth, y1: yPos, y2: yPos }));
+      group.appendChild(svgEl('text', { class: 'tick-label', x: margin.left - 8, y: yPos + 3.5, 'text-anchor': 'end' }, compactMoney(value)));
+    }
+  }
+  // Every band and line on this chart is drawn through this scale. Linear: a
+  // value above the axis top is clipped flat at the top edge (capitalAxisPeak).
+  // Log: a day with no capital sits on the floor.
+  const y = (value) => yFrame(logScale ? Math.log10(Math.max(value, CAPITAL_LOG_FLOOR)) : Math.min(value, yMax));
   const times = points.map((p) => parseDay(p.date).getTime());
   const [tMin, tMax] = [times[0], times[times.length - 1]];
   const x = (iso) =>
     margin.left +
     (tMax === tMin ? plotWidth / 2 : ((parseDay(iso).getTime() - tMin) / (tMax - tMin)) * plotWidth);
+
+  if (!share && !logScale) {
+    points.forEach((p, i) => {
+      if (dayTops[i] <= yMax) return;
+      const label = svgEl(
+        'text',
+        { x: x(p.date) - 6, y: y(yMax) + 14, 'text-anchor': 'end', 'font-weight': 600 },
+        `Off scale ${dayLabel(p.date)}: ${compactMoney(dayTops[i])}`
+      );
+      label.style.fill = cssVar('--text-primary');
+      group.appendChild(label);
+    });
+  }
 
   const colors = CAPITAL_BANDS.map((s) => cssVar(s.varName));
   const surface = cssVar('--surface-1');
@@ -1815,7 +1910,7 @@ function drawCapital(points, netWorth) {
             ? [
                 '',
                 nd.estimated
-                  ? 'Total value = configured opening balance (data/accounts.json),'
+                  ? 'Total value = the starting value you entered,'
                   : 'Total value (Positions snapshot only) = Total committed + Cash + Unrealized',
                 nd.estimated
                   ? '  booked as cash in place of a missing earlier snapshot.'
@@ -1870,7 +1965,7 @@ function drawCapital(points, netWorth) {
   } else if (ndAnchors.length >= 2) {
     const hasEstimate = ndAnchors.some((a) => a.estimated);
     const note = hasEstimate
-      ? `Dots = ${ndAnchors.length} snapshots (the earliest is a configured opening balance, shown hollow); band between is interpolated.`
+      ? `Dots = ${ndAnchors.length} snapshots (the earliest is the starting value you entered, shown hollow); band between is interpolated.`
       : `Dots = ${ndAnchors.length} snapshots; band between is interpolated.`;
     legend.appendChild(el('span', { class: 'legend-note' }, note));
   } else if (ndAnchors.length === 1 && ndAnchors[0].estimated) {
@@ -2213,59 +2308,142 @@ function drawWheelState(wheelState, netWorth) {
 /* --------------------------------------------- chart: cumulative P/L lines */
 
 /**
- * `pnl_series` only has closed-trade events, so it understates today: shares
- * still held and options still open haven't generated a closing transaction,
- * so an unrealized loss on them reads as break-even. This appends one extra
- * point, dated today, built from `data.portfolio`'s five already-computed
- * mark-to-market terms (PortfolioMetrics.mark_to_market_pl in metrics.py):
- * realized option P/L, realized stock P/L, dividends, unrealized stock P/L,
- * open-option P/L. Only drawPnl() sees this; Cash Flow/PPD keep reading the
- * untouched `pnl_series` (render() passes each its own copy), and the
- * point's `option_pl`/`stock_pl`/`total_pl` deltas are 0 -- it's a snapshot,
- * not a cash event those charts should bucket.
- *
- * `cum_stock_pl` here is a chart *position*, not an accounting figure --
- * it's everything besides realized option P/L (unrealized stock, dividends,
- * open-option P/L included), kept only so the Full wheel P/L line still
- * plots as Premium + this. The real breakdown (5 separate terms) is what
- * drawPnl()'s tooltip shows for this point, never collapsed into "Stock
- * P/L" as if that were its own calculation.
- *
- * Skipped when there's no prior point to extend, mark-to-market is missing,
- * or the view is cropped to a past end date (today's prices don't belong on
- * a deliberately historical slice).
+ * The chart's points, straight from the backend's `pnl_history`
+ * (wheel/pnlhistory.py): one per date with each cumulative part of the
+ * Total, then the `today` valuation, if the backend sent one, flagged
+ * `today: true`. Its `total_pl` is the dashboard's mark-to-market P/L
+ * exactly. Nothing is recomputed here; the input is never mutated.
  */
-function appendMarkToMarketPoint(series, meta, portfolio) {
-  if (!series.length || !portfolio) return series;
-  if (portfolio.mark_to_market_pl == null) return series;
-  if (!meta.through || !meta.data_last_date || meta.through < meta.data_last_date) return series;
-  const last = series[series.length - 1];
-  const todayIso = localIso(Date.now());
-  if (todayIso <= last.date) return series; // last close already is today (or data is dated past it)
-  return [
-    ...series,
-    {
-      date: todayIso,
-      option_pl: 0,
-      stock_pl: 0,
-      total_pl: 0,
-      cum_option_pl: last.cum_option_pl,
-      cum_stock_pl: portfolio.mark_to_market_pl - last.cum_option_pl,
-      cum_total_pl: portfolio.mark_to_market_pl,
-      synthetic: true,
-      option_realized_pl: portfolio.option_realized_pl,
-      stock_realized_pl: portfolio.stock_realized_pl,
-      stock_unrealized_pl: portfolio.stock_unrealized_pl,
-      option_open_pl: portfolio.option_open_pl,
-      dividends_received: portfolio.dividends_received,
-    },
-  ];
+function pnlHistoryPoints(history) {
+  if (!history || !Array.isArray(history.rows)) return [];
+  const points = history.rows.map((row) => ({ ...row, today: false }));
+  if (history.today) points.push({ ...history.today, today: true });
+  return points;
 }
 
-function drawPnl(series) {
+// The parts of Total P/L, one line each. Realized money is grouped by where it
+// came from: wheel premium, hedges, a spread with the shares its put assignment
+// left behind, and every other stock sale. Those four add up to realized P/L
+// before dividends, so Total still equals the sum of the lines (today also adds
+// open options, drawn as a single marker).
+const PNL_WHEEL_PREMIUM_LINE = {
+  key: 'option_realized_by_book',
+  book: 'wheel',
+  label: 'Wheel premium P/L (realized, no spreads or hedges)',
+  short: 'Wheel premium',
+  varName: '--series-5',
+  width: 2.5,
+};
+const PNL_HEDGE_LINE = {
+  key: 'option_realized_by_book',
+  book: 'hedge',
+  label: 'Hedges and long options P/L (realized)',
+  short: 'Hedges',
+  varName: '--series-1',
+  width: 2.5,
+};
+// A credit spread's own option P/L plus the realized P/L of the shares its
+// put assignment left behind (`spread_with_shares_realized_pl`, backend
+// wheel/pnlhistory.py), so a spread that ended in shares reads as one result.
+const PNL_SPREAD_WITH_SHARES_LINE = {
+  key: 'spread_with_shares_realized_pl',
+  label: 'Spread P/L with its assigned shares (realized)',
+  short: 'Spread with its shares',
+  varName: '--series-7',
+  width: 1.5,
+};
+const PNL_OTHER_STOCK_LINE = {
+  key: 'stock_other_realized_pl',
+  label: 'Other stock P/L (realized, shares sold)',
+  short: 'Other stock P/L',
+  varName: '--series-3',
+};
+const PNL_PART_LINES = [
+  PNL_WHEEL_PREMIUM_LINE,
+  PNL_HEDGE_LINE,
+  PNL_SPREAD_WITH_SHARES_LINE,
+  PNL_OTHER_STOCK_LINE,
+  { key: 'unrealized_stock_pl', label: 'Stock P/L (unrealized, shares still held)', short: 'Unrealized stock', varName: '--series-3', dash: '2,4' },
+  { key: 'dividends_received', label: 'Dividends', short: 'Dividends', varName: '--series-4' },
+];
+const PNL_TOTAL_LINE = { key: 'total_pl', label: 'Total P/L (mark-to-market)', varName: '--series-2', width: 4.5 };
+/** One line's value on a point. Book lines read the backend's per-book split. */
+function pnlLineValue(point, line) {
+  if (!line.book) return point[line.key];
+  return point[line.key] ? point[line.key][line.book] : null;
+}
+
+const PNL_BOOK_LABELS = [
+  ['wheel', 'Wheel premium (puts and covered calls)'],
+  ['hedge', 'Hedges and long options (LEAPS included)'],
+  ['spread', 'Spreads'],
+];
+
+/**
+ * "Option P/L = Wheel premium + Hedges + Spreads" lines for a tooltip.
+ * `rounding` is the backend's own gap between the separately rounded books
+ * and the total, shown as its own term when there is one.
+ */
+function pnlBookLines(title, books, rounding, total, cents) {
+  if (!books) return [];
+  const labels = PNL_BOOK_LABELS.map(([, label]) => label);
+  const amounts = PNL_BOOK_LABELS.map(([book]) => cents(books[book]));
+  if (rounding) {
+    labels.push('Rounding');
+    amounts.push(cents(rounding));
+  }
+  return ['', `${title} = ${labels.join(' + ')}`, `= ${amounts.join(' + ')}`, `= ${cents(total)}`];
+}
+
+/**
+ * Cumulative Wheel P/L, every part of the total as its own line: realized
+ * wheel premium, hedges, spread with its assigned shares and other stock
+ * (the four realized groups, see PNL_PART_LINES), stock P/L unrealized (shares
+ * held that day at that day's close, less their cost), dividends, and the
+ * Total, which is their sum. Today's point (hollow dots) uses live prices and is the only
+ * date that also counts open options, shown as one marker: there are no past
+ * option prices.
+ */
+// The Cumulative Wheel P/L chart rounds its axis numbers to the nearest $100
+// (its end-of-line values are exact). Gridlines are spaced by pnlGridStep (about ten lines across the
+// chart, always a multiple of $100 so each label matches its line). Display
+// rounding only: the tooltip and table keep the exact figures.
+const PNL_CHART_ROUNDING = 100;
+const PNL_CHART_GRID_TARGET_LINES = 10;
+
+function pnlGridStep(yMin, yMax) {
+  const span = yMax - yMin;
+  if (!(span > 0)) return PNL_CHART_ROUNDING;
+  return Math.max(PNL_CHART_ROUNDING, Math.ceil(niceStep(span, PNL_CHART_GRID_TARGET_LINES) / PNL_CHART_ROUNDING) * PNL_CHART_ROUNDING);
+}
+
+function roundToNearest(value, step) {
+  return Math.round(value / step) * step;
+}
+
+function drawPnlGridlines(group, { margin, plotWidth, y, yMin, yMax }) {
+  const step = pnlGridStep(yMin, yMax);
+  const firstLine = Math.ceil(yMin / step) * step;
+  for (let value = firstLine; value <= yMax + 1e-9; value += step) {
+    const yPos = y(value);
+    group.appendChild(
+      svgEl('line', { class: 'grid-line', x1: margin.left, x2: margin.left + plotWidth, y1: yPos, y2: yPos })
+    );
+    group.appendChild(
+      svgEl(
+        'text',
+        { class: 'tick-label', x: margin.left - 8, y: yPos + 3.5, 'text-anchor': 'end' },
+        money(roundToNearest(value, PNL_CHART_ROUNDING))
+      )
+    );
+  }
+}
+
+function drawPnl(history) {
   const svg = $('chart-pnl');
   const legend = $('legend-pnl');
   clear(legend);
+  const series = pnlHistoryPoints(history);
   if (!series.length) {
     clear(svg);
     toggleChartCard(svg, false);
@@ -2273,21 +2451,28 @@ function drawPnl(series) {
   }
   toggleChartCard(svg, true);
 
-  const lines = [
-    { key: 'cum_option_pl', label: 'Premium collected (net)', varName: '--series-1' },
-    { key: 'cum_stock_pl', label: 'Stock P/L', varName: '--series-3' },
-    { key: 'cum_total_pl', label: 'Full wheel P/L', varName: '--series-2' },
-  ];
+  const lines = [...PNL_PART_LINES, PNL_TOTAL_LINE];
   const colors = lines.map((line) => cssVar(line.varName));
+  // A line whose split is missing on any date is left out, not drawn with a gap.
+  const plottable = lines.filter((line) => series.every((point) => pnlLineValue(point, line) !== null && pnlLineValue(point, line) !== undefined));
+  // Open options are one marker: they count only today, so they have no line.
+  const optionColor = cssVar('--series-1');
+  const lastPoint = series[series.length - 1];
+  const hasToday = lastPoint.today === true;
 
-  const values = series.flatMap((point) => lines.map((line) => point[line.key]));
-  const margin = { top: 14, right: 58, bottom: 30, left: 62 };
+  const values = series.flatMap((point) => plottable.map((line) => pnlLineValue(point, line)));
+  if (hasToday) values.push(lastPoint.open_option_pl);
+  // Wide enough for an exact end value such as -$1,958.05.
+  const margin = { top: 14, right: 92, bottom: 30, left: 62 };
   const width = chartWidth(svg);
-  const height = 288;
+  // Taller than the other charts so the end-of-line values, nudged apart
+  // when they are close, stay beside their own lines.
+  const height = 460;
   const yMin = Math.min(0, ...values) * 1.08;
-  const yMax = Math.max(...values) * 1.08 || 1;
+  const yMax = Math.max(0, ...values) * 1.08 || 1;
 
-  const { group, plotWidth, plotHeight, y } = frame(svg, { width, height, margin, yMin, yMax });
+  const { group, plotWidth, plotHeight, y } = frame(svg, { width, height, margin, yMin, yMax, grid: false });
+  drawPnlGridlines(group, { margin, plotWidth, y, yMin, yMax });
 
   const times = series.map((point) => parseDay(point.date).getTime());
   const [tMin, tMax] = [times[0], times[times.length - 1]];
@@ -2297,131 +2482,150 @@ function drawPnl(series) {
 
   if (yMin < 0) {
     group.appendChild(
-      svgEl('line', {
-        class: 'axis-line',
-        x1: margin.left,
-        x2: margin.left + plotWidth,
-        y1: y(0),
-        y2: y(0),
+      svgEl('line', { class: 'axis-line', x1: margin.left, x2: margin.left + plotWidth, y1: y(0), y2: y(0) })
+    );
+  }
+
+  lines.forEach((line, index) => {
+    if (!plottable.includes(line)) return;
+    group.appendChild(
+      svgEl('path', {
+        d: 'M' + series.map((point) => `${x(point.date)},${y(pnlLineValue(point, line))}`).join('L'),
+        fill: 'none',
+        stroke: colors[index],
+        'stroke-width': line.width || 2,
+        'stroke-linejoin': 'round',
+        'stroke-linecap': 'round',
+        ...(line.dash ? { 'stroke-dasharray': line.dash } : {}),
+      })
+    );
+    if (hasToday) {
+      group.appendChild(
+        svgEl('circle', {
+          class: 'pnl-mtm-marker',
+          cx: x(lastPoint.date),
+          cy: y(pnlLineValue(lastPoint, line)),
+          r: 3.5,
+          fill: cssVar('--surface-1'),
+          stroke: colors[index],
+          'stroke-width': 2,
+        })
+      );
+    }
+  });
+  if (hasToday) {
+    // Open options: valued today only, so a single marker, not a line.
+    group.appendChild(
+      svgEl('rect', {
+        class: 'pnl-mtm-marker',
+        x: x(lastPoint.date) - 4,
+        y: y(lastPoint.open_option_pl) - 4,
+        width: 8,
+        height: 8,
+        fill: cssVar('--surface-1'),
+        stroke: optionColor,
+        'stroke-width': 2,
       })
     );
   }
 
-  // The synthetic "today" point (see appendMarkToMarketPoint()) is never a
-  // closed trade -- its whole segment is drawn dashed, same convention the
-  // Capital projection chart uses for its own hypothetical-vs-real split, so
-  // "this part is a live mark, not a historical fact" reads at a glance.
-  const lastPoint = series[series.length - 1];
-  const hasMtm = lastPoint.synthetic === true;
-  const realSeries = hasMtm ? series.slice(0, -1) : series;
-
-  lines.forEach((line, index) => {
-    const realPath = realSeries.map((point) => `${x(point.date)},${y(point[line.key])}`).join('L');
-    group.appendChild(
-      svgEl('path', {
-        d: 'M' + realPath,
-        fill: 'none',
-        stroke: colors[index],
-        'stroke-width': 2,
-        'stroke-linejoin': 'round',
-        'stroke-linecap': 'round',
-      })
+  // End labels, nudged apart so close values stay readable. A line that ends
+  // at $0 gets no label: the value is in the tooltip and table, and zero labels
+  // pile up on the axis line.
+  const endLabels = lines
+    .map((line, index) => ({ line, color: colors[index] }))
+    .filter(({ line }) => plottable.includes(line))
+    .map(({ line, color }) => ({ value: pnlLineValue(lastPoint, line), y: y(pnlLineValue(lastPoint, line)), color }));
+  if (hasToday) endLabels.push({ value: lastPoint.open_option_pl, y: y(lastPoint.open_option_pl), color: optionColor });
+  const labelsShown = endLabels.filter((label) => Math.round(label.value * 100) !== 0);
+  labelsShown.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < labelsShown.length; i++) {
+    labelsShown[i].y = Math.max(labelsShown[i].y, labelsShown[i - 1].y + 12);
+  }
+  labelsShown.forEach((label) => {
+    const node = svgEl(
+      'text',
+      { x: x(lastPoint.date) + 7, y: label.y + 3.5, 'font-weight': 600 },
+      money(label.value, { cents: true })
     );
-    if (hasMtm && realSeries.length) {
-      const bridgeFrom = realSeries[realSeries.length - 1];
-      group.appendChild(
-        svgEl('path', {
-          d: `M${x(bridgeFrom.date)},${y(bridgeFrom[line.key])}L${x(lastPoint.date)},${y(lastPoint[line.key])}`,
-          fill: 'none',
-          stroke: colors[index],
-          'stroke-width': 2,
-          'stroke-linejoin': 'round',
-          'stroke-linecap': 'round',
-          'stroke-dasharray': '5,4',
-        })
-      );
-    }
-    // Direct-label the endpoint only -- never a number on every point.
-    const last = series[series.length - 1];
-    group.appendChild(
-      svgEl(
-        'text',
-        {
-          x: x(last.date) + 7,
-          y: y(last[line.key]) + 3.5,
-          fill: 'var(--text-secondary)',
-          'font-weight': 600,
-        },
-        compactMoney(last[line.key])
-      )
-    );
+    // Inline style, not the fill attribute: the stylesheet's `svg text { fill }`
+    // rule would otherwise paint every end value in muted grey.
+    node.style.fill = label.color;
+    group.appendChild(node);
   });
 
   timeAxis(group, series.map((point) => point.date), x, margin.top + plotHeight, plotWidth);
 
-  // Follower dots are appended before the crosshair layer so its overlay,
-  // which must receive the pointer, stays on top.
+  // Follower dots go before the crosshair layer so its overlay, which must
+  // receive the pointer, stays on top.
   const dots = lines.map((_, index) =>
     group.appendChild(
-      svgEl('circle', {
-        r: 4,
-        fill: colors[index],
-        stroke: cssVar('--surface-1'),
-        'stroke-width': 2,
-        opacity: 0,
-      })
+      svgEl('circle', { r: 4, fill: colors[index], stroke: cssVar('--surface-1'), 'stroke-width': 2, opacity: 0 })
     )
   );
 
+  const cents = (v) => money(v, { cents: true });
   crosshairLayer(svg, group, { margin, plotWidth, plotHeight, width }, series, (p) => x(p.date), {
-    label:
-      'Cumulative net option premium, stock P/L, and full wheel P/L by day. Arrow keys step through dates.',
+    label: 'Cumulative P/L by part: options, stock sold, stock held, dividends, and the total. Arrow keys step through dates.',
     onIndex: (index, at) => {
       const point = series[index];
       dots.forEach((dot, i) => {
+        if (!plottable.includes(lines[i])) return;
         dot.setAttribute('cx', x(point.date));
-        dot.setAttribute('cy', y(point[lines[i].key]));
+        dot.setAttribute('cy', y(pnlLineValue(point, lines[i])));
         dot.setAttribute('opacity', 1);
       });
-      // The synthetic point (see appendMarkToMarketPoint()) isn't a closed
-      // trade -- its own tooltip, not the chart's usual two-line split,
-      // which would otherwise present "Stock P/L" here as if it were a real
-      // figure when it's actually a residual blending in dividends and
-      // open-option P/L too. This lists the five real terms instead.
-      if (point.synthetic) {
-        showTooltip(
-          at,
-          `Wheel P/L today: ${money(point.cum_total_pl, { cents: true })}`,
-          [
-            { label: 'Option P/L', value: money(point.option_realized_pl, { cents: true }) },
-            { label: 'Realized stock P/L', value: money(point.stock_realized_pl, { cents: true }) },
-            { label: 'Unrealized stock P/L', value: money(point.stock_unrealized_pl, { cents: true }) },
-            { label: 'Open option P/L', value: money(point.option_open_pl, { cents: true }) },
-            { label: 'Dividends', value: money(point.dividends_received, { cents: true }) },
-          ],
-          null
-        );
-        return;
+      const rows = lines
+        .map((line, i) => ({ line, color: colors[i] }))
+        .filter(({ line }) => plottable.includes(line))
+        .map(({ line, color }) => ({ label: line.label, value: cents(pnlLineValue(point, line)), color, dash: line.dash }));
+      const parts = PNL_PART_LINES.map((line) => line.short);
+      const amounts = PNL_PART_LINES.map((line) => cents(pnlLineValue(point, line)));
+      // The backend's own rounding between the wheel, hedge and spread books
+      // and the option total: a term of the sum, never folded into a line.
+      if (point.option_realized_book_rounding) {
+        parts.push('Rounding');
+        amounts.push(cents(point.option_realized_book_rounding));
+      }
+      if (point.today) {
+        rows.splice(PNL_PART_LINES.length, 0, { label: 'Open options (today only)', value: cents(point.open_option_pl), color: optionColor });
+        parts.push('Open options');
+        amounts.push(cents(point.open_option_pl));
+        if (point.rounding_adjustment) {
+          parts.push('Rounding');
+          amounts.push(cents(point.rounding_adjustment));
+        }
       }
       showTooltip(
         at,
-        longDate(point.date),
-        [
-          ...lines.map((line, i) => ({
-            label: line.label,
-            value: money(point[line.key], { cents: true }),
-            color: colors[i],
-          })),
-          { label: 'Full wheel P/L that day', value: money(point.total_pl, { cents: true }) },
-        ],
+        point.today ? `Today (mark-to-market), ${longDate(point.date)}` : longDate(point.date),
+        rows,
         formula([
-          "That day's Full wheel P/L = Premium (net) that day + Stock P/L that day",
-          `= ${money(point.option_pl, { cents: true })} + ${money(point.stock_pl, { cents: true })}`,
-          `= ${money(point.total_pl, { cents: true })}`,
+          `Total P/L = ${parts.join(' + ')}`,
+          `= ${amounts.join(' + ')}`,
+          `= ${cents(point.total_pl)}`,
+          ...(point.today
+            ? pnlBookLines(
+                'Open options',
+                point.open_option_pl_by_book,
+                point.open_option_pl_book_rounding,
+                point.open_option_pl,
+                cents
+              )
+            : []),
           '',
-          'Cumulative Full wheel P/L = Premium to date + Stock P/L to date',
-          `= ${money(point.cum_option_pl, { cents: true })} + ${money(point.cum_stock_pl, { cents: true })}`,
-          `= ${money(point.cum_total_pl, { cents: true })}`,
+          point.today
+            ? '· Today uses live prices and is the only date that counts open options (no past option prices exist).'
+            : "· Unrealized: shares held that day at that day's close, less what they cost.",
+          ...(point.today && point.open_option_pl_marked === false
+            ? ['· Open options: estimate, an option with no price counts at its whole premium.']
+            : []),
+          ...(point.unpriced_tickers && point.unpriced_tickers.length
+            ? [`· No closing price that day for ${point.unpriced_tickers.join(', ')}: left out of unrealized.`]
+            : []),
+          ...(point.rounding_adjustment || point.option_realized_book_rounding
+            ? ['· Rounding: each figure is rounded to the cent on its own, so a sum can be a cent off.']
+            : []),
         ])
       );
     },
@@ -2431,27 +2635,46 @@ function drawPnl(series) {
   lines.forEach((line, i) => {
     const item = el('span');
     const swatch = el('i', { class: 'line' });
-    swatch.style.background = colors[i];
+    swatch.style.background = line.dash
+      ? `repeating-linear-gradient(90deg, ${colors[i]} 0 3px, transparent 3px 6px)`
+      : colors[i];
     item.appendChild(swatch);
     item.appendChild(document.createTextNode(line.label));
     legend.appendChild(item);
   });
-  if (hasMtm) {
+  if (hasToday) {
     legend.appendChild(
-      el('span', { class: 'legend-note' }, 'Dashed = today, mark-to-market (not yet realized)')
+      el('span', { class: 'legend-note' }, 'Hollow dots = today at live prices; the square = open options, valued today only')
     );
   }
+  for (const warning of (history && history.warnings) || []) {
+    legend.appendChild(el('span', { class: 'legend-note' }, warning));
+  }
 
+  const book = (point, name) => (point.option_realized_by_book ? cents(point.option_realized_by_book[name]) : '—');
   buildTable(
     'pnl-table',
-    ['Date', 'Premium that day', 'Stock P/L that day', 'Cum. premium', 'Cum. stock P/L', 'Cum. full wheel P/L'],
+    [
+      'Date',
+      'Wheel premium (realized)',
+      'Hedges (realized)',
+      'Spread with its shares (realized)',
+      'Other stock P/L (realized)',
+      'Stock P/L (unrealized)',
+      'Dividends',
+      'Open options',
+      'Total P/L (mark-to-market)',
+    ],
     series.map((point) => [
-      point.synthetic ? 'Today (mark-to-market)' : point.date,
-      money(point.option_pl, { cents: true }),
-      money(point.stock_pl, { cents: true }),
-      money(point.cum_option_pl, { cents: true }),
-      money(point.cum_stock_pl, { cents: true }),
-      money(point.cum_total_pl, { cents: true }),
+      point.today ? 'Today (mark-to-market)' : point.date,
+      book(point, 'wheel'),
+      book(point, 'hedge'),
+      cents(point.spread_with_shares_realized_pl),
+      cents(point.stock_other_realized_pl),
+      cents(point.unrealized_stock_pl),
+      cents(point.dividends_received),
+      point.today ? cents(point.open_option_pl) : '—',
+      cents(point.total_pl),
     ])
   );
 }
@@ -2471,10 +2694,20 @@ const CASHFLOW_TABLE_HEAD = [
     ]),
   },
   {
-    text: 'Wheel realized P/L',
+    text: 'Option cash',
     title: formula([
-      'Wheel realized P/L = Option P/L + Stock P/L',
-      'Dated to when a leg closes or a lot is sold, not when premium was collected.',
+      'Option cash = Premium sold - Paid to close or buy options - Their fees',
+      'The part of Net cash flow that came from options; no dividends or account charges.',
+    ]),
+  },
+  {
+    text: 'Realized option P/L',
+    title: formula([
+      'Realized option P/L = P/L on every option trade that closed this month',
+      '  Wheel, spread and hedge trades. Stock is left out.',
+      'Counted when a trade closes, expires or is assigned, not when premium is sold.',
+      'Over all months this is the option trades only. The Performance card\'s',
+      'Option P/L (realized) also adds the stock result of shares a spread left you.',
     ]),
   },
   'Avg collateral',
@@ -2577,23 +2810,27 @@ function weeklyWheelPl(rows, pnlSeries) {
  * the x-axis is categorical (one slot per month) rather than the continuous
  * date scale `timeAxis()` assumes.
  *
- * Realized wheel P/L is overlaid as its own line, not a third stacked
- * segment -- it is not additive with In/Out (it is a different, event-dated
- * view of overlapping cash, not a component of this month's cash total) and
- * answers a different question than the bars do. Cash flow books a credit
- * the moment premium is *sold* (STO); wheel P/L only once the leg actually
- * *closes*. So a month heavy on new short premium but light on closes shows
- * a tall In segment next to a flat wheel-P/L line -- that gap is the whole
- * point of showing both: it is what separates "cash is coming in" from "the
- * wheel is actually profitable," which is what decides whether this can be
- * relied on as real monthly income. See the dashboard's explanation for the
- * full mechanics (also in docs/metrics.md).
+ * Realized option P/L is overlaid as its own line, not a third stacked
+ * segment -- it is not additive with In/Out (it is a different, close-dated
+ * view of the same option cash, not a component of this month's cash total).
+ * Cash flow books a credit the moment premium is *sold* (STO); option P/L
+ * only once the leg actually *closes*. So a month heavy on new short premium
+ * but light on closes shows a tall In segment next to a low line -- that
+ * timing gap is the point of showing both.
+ *
+ * The line is options only, deliberately: the bars exclude share purchases
+ * and sales (capital moves, not income), so stock P/L on the line would be
+ * compared with cash that never includes it, and one called-away lot would
+ * dwarf every month of premium. Stock P/L lives in Periodic P/L next door.
+ * Summed over every month the line is the P/L of every option trade (wheel,
+ * spread and hedge), without the stock result of shares a spread left you.
+ * The Performance card's Option P/L (realized) adds that stock result.
  *
  * Two reference lines, averaged over every month `rows` shows (the same
  * selected-range summary `renderCashFlowTiles`'s "Avg monthly income" tile
  * uses -- see `wheel.cashflow.range_summary`): a dashed red line at the
- * range's avg monthly income, and a dotted line (wheel's own color) at its
- * avg wheel realized P/L. Both are plain averages, not clamped to zero, so a
+ * range's avg monthly income, and a dotted line (the line's own color) at its
+ * avg realized option P/L. Both are plain averages, not clamped to zero, so a
  * losing range draws its line below the zero axis exactly like a losing
  * month's bar would -- no separate handling for a negative average anywhere
  * here.
@@ -2619,7 +2856,7 @@ function drawCashFlow(rows, trailing, pnlSeries) {
   // lines are directly comparable. Averaging, not summing, so a negative
   // month pulls the line below zero exactly as it should -- no special-casing
   // for sign anywhere below.
-  const avgWheelPl = wheelPl.length ? wheelPl.reduce((sum, w) => sum + w.total_pl / wheelPl.length, 0) : null;
+  const avgWheelPl = wheelPl.length ? wheelPl.reduce((sum, w) => sum + w.option_pl / wheelPl.length, 0) : null;
   const margin = { top: 14, right: 20, bottom: 30, left: 62 };
   const width = chartWidth(svg);
   const height = 260;
@@ -2629,7 +2866,7 @@ function drawCashFlow(rows, trailing, pnlSeries) {
   // just the net that's left over.
   const inFlow = rows.map((row) => row.gross_credits);
   const outFlow = rows.map((row) => -(row.gross_debits + row.fees));
-  const values = [...inFlow, ...outFlow, ...wheelPl.map((w) => w.total_pl)];
+  const values = [...inFlow, ...outFlow, ...wheelPl.map((w) => w.option_pl)];
   if (avgIncome !== null && avgIncome !== undefined) values.push(avgIncome);
   if (avgWheelPl !== null && avgWheelPl !== undefined) values.push(avgWheelPl);
   const yMin = Math.min(0, ...values) * 1.15;
@@ -2642,7 +2879,7 @@ function drawCashFlow(rows, trailing, pnlSeries) {
   const hitWidth = Math.max(barWidth, Math.min(slot * 0.9, slot - 2));
   const positive = cssVar('--pos'); // credit/inflow identity -- direction, not P/L sign
   const negative = cssVar('--neg'); // debit/outflow identity -- direction, not P/L sign
-  const wheelColor = cssVar('--series-2'); // same color drawPnl() uses for "Full wheel P/L"
+  const wheelColor = cssVar('--series-2'); // same color drawPnl() uses for its Total P/L line
   const zeroY = y(0);
   const centers = rows.map((_, index) => margin.left + slot * (index + 0.5));
 
@@ -2693,10 +2930,10 @@ function drawCashFlow(rows, trailing, pnlSeries) {
     }
   });
 
-  // Phase 2: wheel realized P/L as a connected line + per-month dot, on top
+  // Phase 2: realized option P/L as a connected line + per-month dot, on top
   // of the bars -- see the function doc for why it's a line, not a third
   // stacked segment.
-  const wheelPath = centers.map((cx, index) => `${cx},${y(wheelPl[index].total_pl)}`).join('L');
+  const wheelPath = centers.map((cx, index) => `${cx},${y(wheelPl[index].option_pl)}`).join('L');
   group.appendChild(
     svgEl('path', {
       d: 'M' + wheelPath,
@@ -2711,7 +2948,7 @@ function drawCashFlow(rows, trailing, pnlSeries) {
     group.appendChild(
       svgEl('circle', {
         cx: centers[index],
-        cy: y(wp.total_pl),
+        cy: y(wp.option_pl),
         r: 3,
         fill: wheelColor,
         stroke: cssVar('--surface-1'),
@@ -2736,7 +2973,7 @@ function drawCashFlow(rows, trailing, pnlSeries) {
       tabindex: '0',
       'aria-label': `${monthLabel(row.period)}: net cash flow ${money(row.net_cash_flow, {
         cents: true,
-      })}, wheel realized P/L ${money(wp.total_pl, { cents: true })}`,
+      })}, realized option P/L ${money(wp.option_pl, { cents: true })}`,
     });
     group.appendChild(hit);
     attachTip(
@@ -2751,11 +2988,12 @@ function drawCashFlow(rows, trailing, pnlSeries) {
           value: money(row.net_cash_flow, { cents: true }),
           valueClass: row.net_cash_flow < 0 ? 'neg' : 'pos',
         },
+        { label: 'Option cash', value: money(row.option_cash_flow, { cents: true }) },
         {
-          label: 'Wheel realized P/L',
-          value: money(wp.total_pl, { cents: true }),
+          label: 'Realized option P/L',
+          value: money(wp.option_pl, { cents: true }),
           color: wheelColor,
-          valueClass: wp.total_pl < 0 ? 'neg' : 'pos',
+          valueClass: wp.option_pl < 0 ? 'neg' : 'pos',
         },
         { label: 'Avg collateral', value: money(row.avg_collateral) },
         { label: 'Monthly yield', value: pct(row.monthly_yield_pct, 2) },
@@ -2765,10 +3003,14 @@ function drawCashFlow(rows, trailing, pnlSeries) {
         `= ${money(row.gross_credits, { cents: true })} - ${money(row.gross_debits, { cents: true })} - ${money(row.fees, { cents: true })}`,
         `= ${money(row.net_cash_flow, { cents: true })}`,
         '',
-        'Wheel realized P/L = Premium collected (net) + Stock P/L',
-        '  Dated to leg close / lot sale, not to premium sale.',
-        `= ${money(wp.option_pl, { cents: true })} + ${money(wp.stock_pl, { cents: true })}`,
-        `= ${money(wp.total_pl, { cents: true })}`,
+        'Net cash flow = Option cash + Dividends - Account charges',
+        `= ${money(row.option_cash_flow, { cents: true })} + ${money(row.dividends, { cents: true })} - ${money(row.account_charges, { cents: true })}`,
+        `= ${money(row.net_cash_flow, { cents: true })}`,
+        '',
+        'Realized option P/L = P/L on every option trade that closed this month',
+        '  Wheel, spread and hedge trades. Stock is left out.',
+        '  Counted when a trade closes, not when premium is sold.',
+        `= ${money(wp.option_pl, { cents: true })}`,
         '',
         'Monthly yield % = Net cash flow ÷ Avg allocated collateral × 100',
         `= ${money(row.net_cash_flow, { cents: true })} ÷ ${money(row.avg_collateral)} × 100`,
@@ -2829,10 +3071,10 @@ function drawCashFlow(rows, trailing, pnlSeries) {
     group.appendChild(line);
     attachTip(
       line,
-      'Avg wheel realized P/L (selected range)',
-      [{ label: 'Avg wheel realized P/L', value: money(avgWheelPl, { cents: true }) }],
+      'Avg realized option P/L (selected range)',
+      [{ label: 'Avg realized option P/L', value: money(avgWheelPl, { cents: true }) }],
       formula([
-        'Avg wheel realized P/L = Total wheel realized P/L ÷ Months shown',
+        'Avg realized option P/L = Total realized option P/L ÷ Months shown',
         `  (${wheelPl.length} month(s))`,
         `= ${money(avgWheelPl, { cents: true })}`,
       ])
@@ -2868,14 +3110,14 @@ function drawCashFlow(rows, trailing, pnlSeries) {
 
   svg.setAttribute(
     'aria-label',
-    `Monthly cash flow, split into money in and money out, versus realized wheel P/L (line), ` +
+    `Monthly cash flow, split into money in and money out, versus realized option P/L (line), ` +
       `${rows.length} month(s) from ${monthLabel(rows[0].period)} to ` +
       `${monthLabel(rows[rows.length - 1].period)}. Hover or focus a month for its breakdown.` +
       (avgIncome !== null && avgIncome !== undefined
         ? ` Dashed red line marks the avg monthly income of ${money(avgIncome, { cents: true })} over this range.`
         : '') +
       (avgWheelPl !== null && avgWheelPl !== undefined
-        ? ` Dotted orange line marks the avg wheel realized P/L of ${money(avgWheelPl, { cents: true })} over this range.`
+        ? ` Dotted orange line marks the avg realized option P/L of ${money(avgWheelPl, { cents: true })} over this range.`
         : '')
   );
 
@@ -2890,14 +3132,14 @@ function drawCashFlow(rows, trailing, pnlSeries) {
   const outSwatch = el('i');
   outSwatch.style.background = negative;
   outSwatchItem.appendChild(outSwatch);
-  outSwatchItem.appendChild(document.createTextNode('Out: BTC costs + fees paid'));
+  outSwatchItem.appendChild(document.createTextNode('Out: buying back (BTC) or buying options (BTO), plus fees'));
   legend.appendChild(outSwatchItem);
 
   const wheelSwatchItem = el('span');
   const wheelSwatch = el('i', { class: 'line' });
   wheelSwatch.style.background = wheelColor;
   wheelSwatchItem.appendChild(wheelSwatch);
-  wheelSwatchItem.appendChild(document.createTextNode('Wheel realized P/L (what actually closed profitably)'));
+  wheelSwatchItem.appendChild(document.createTextNode('Realized option P/L (every option trade that closed that month)'));
   legend.appendChild(wheelSwatchItem);
 
   if (avgIncome !== null && avgIncome !== undefined) {
@@ -2907,7 +3149,7 @@ function drawCashFlow(rows, trailing, pnlSeries) {
   }
   if (avgWheelPl !== null && avgWheelPl !== undefined) {
     legend.appendChild(
-      el('span', { class: 'legend-note' }, `Dotted orange = avg wheel realized P/L (${money(avgWheelPl, { cents: true })}).`)
+      el('span', { class: 'legend-note' }, `Dotted orange = avg realized option P/L (${money(avgWheelPl, { cents: true })}).`)
     );
   }
 
@@ -2920,7 +3162,8 @@ function drawCashFlow(rows, trailing, pnlSeries) {
       money(row.gross_debits, { cents: true }),
       money(row.fees, { cents: true }),
       money(row.net_cash_flow, { cents: true, sign: true }),
-      money(wheelPl[index].total_pl, { cents: true, sign: true }),
+      money(row.option_cash_flow, { cents: true, sign: true }),
+      money(wheelPl[index].option_pl, { cents: true, sign: true }),
       money(row.avg_collateral),
       pct(row.monthly_yield_pct, 2),
     ])
@@ -3423,12 +3666,17 @@ function drawOpenWheelPl(allRows) {
 
 /* --------------------------------------- chart: cash-flow vs. wheel P/L gap */
 
-const GAP_TABLE_HEAD = ['Week', 'Net cash flow', 'Wheel realized P/L', 'Weekly gap', 'Cumulative gap'];
+const GAP_TABLE_HEAD = ['Week', 'Option cash', 'Realized option P/L', 'Weekly gap', 'Cash in open option trades'];
 
 /**
- * The running difference between cash actually collected (net cash flow,
- * dated to settlement) and wheel P/L actually realized (dated to close) --
- * see that chart's own hint for why the two diverge. Bucketed by ISO week,
+ * The running difference between option cash actually collected (dated to
+ * settlement) and option P/L actually realized (dated to close) -- options
+ * on both sides, so the running total is premium still sitting in open
+ * trades: short premium held minus the cost of long options still held
+ * (with no date filter it equals open legs' cash exactly).
+ * Dividends, account charges and stock P/L are left out: none has a
+ * counterpart on the other side, so including them made the gap track a
+ * called-away lot or a dividend instead of open trades. Bucketed by ISO week,
  * not month, for finer x-axis resolution: bars are the weekly gap
  * (diverging, one categorical slot per week); the line overlaid on the same
  * x positions is its running total, drawn as a rolling-mean trend so the
@@ -3455,7 +3703,7 @@ function drawCashFlowGap(rows, pnlSeries) {
   toggleChartCard(svg, true);
 
   const wheelPl = weeklyWheelPl(rows, pnlSeries);
-  const gaps = rows.map((row, index) => row.net_cash_flow - wheelPl[index].total_pl);
+  const gaps = rows.map((row, index) => row.option_cash_flow - wheelPl[index].option_pl);
   const cumGaps = [];
   let running = 0;
   for (const gap of gaps) {
@@ -3505,17 +3753,17 @@ function drawCashFlowGap(rows, pnlSeries) {
       rect,
       weekRangeLabel(row.week_start, row.week_end),
       [
-        { label: 'Net cash flow', value: money(row.net_cash_flow, { cents: true }) },
-        { label: 'Wheel realized P/L', value: money(wheelPl[index].total_pl, { cents: true }) },
+        { label: 'Option cash', value: money(row.option_cash_flow, { cents: true }) },
+        { label: 'Realized option P/L', value: money(wheelPl[index].option_pl, { cents: true }) },
         { label: 'Weekly gap', value: money(value, { cents: true }) },
-        { label: 'Cumulative gap', value: money(cumGaps[index], { cents: true }) },
+        { label: 'Cash in open option trades', value: money(cumGaps[index], { cents: true }) },
       ],
       formula([
-        'Weekly gap = Net cash flow - Wheel realized P/L',
-        `= ${money(row.net_cash_flow, { cents: true })} - ${money(wheelPl[index].total_pl, { cents: true })}`,
+        'Weekly gap = Option cash - Realized option P/L',
+        `= ${money(row.option_cash_flow, { cents: true })} - ${money(wheelPl[index].option_pl, { cents: true })}`,
         `= ${money(value, { cents: true })}`,
         '',
-        "Cumulative gap = running total of every week's gap so far",
+        "Cash in open option trades = running total of every week's gap so far",
         `= ${money(cumGaps[index], { cents: true })}`,
       ])
     );
@@ -3579,7 +3827,7 @@ function drawCashFlowGap(rows, pnlSeries) {
 
   svg.setAttribute(
     'aria-label',
-    `Cash flow versus wheel P/L gap, ${rows.length} week(s). Cumulative gap now ` +
+    `Option cash versus realized option P/L, ${rows.length} week(s). Cash in open option trades now ` +
       `${money(cumGaps[lastIndex], { cents: true })}. Hover a bar for its week, or the line's end for the running total.`
   );
 
@@ -3588,7 +3836,7 @@ function drawCashFlowGap(rows, pnlSeries) {
   barSwatch.style.background = `linear-gradient(90deg, ${positive} 50%, ${negative} 50%)`;
   barSwatchItem.appendChild(barSwatch);
   barSwatchItem.appendChild(
-    document.createTextNode('Weekly gap; blue: cash flow ahead, red: P/L ahead')
+    document.createTextNode('Weekly gap; blue: more cash came in than was realized, red: less')
   );
   legend.appendChild(barSwatchItem);
 
@@ -3596,7 +3844,7 @@ function drawCashFlowGap(rows, pnlSeries) {
   const lineSwatch = el('i', { class: 'line' });
   lineSwatch.style.background = lineColor;
   lineSwatchItem.appendChild(lineSwatch);
-  lineSwatchItem.appendChild(document.createTextNode('Cumulative gap (smoothed)'));
+  lineSwatchItem.appendChild(document.createTextNode('Cash in open option trades (smoothed)'));
   lineSwatchItem.appendChild(el('b', { class: 'legend-value' }, money(cumGaps[lastIndex], { cents: true })));
   legend.appendChild(lineSwatchItem);
   legend.appendChild(
@@ -3608,8 +3856,8 @@ function drawCashFlowGap(rows, pnlSeries) {
     GAP_TABLE_HEAD,
     rows.map((row, index) => [
       weekRangeLabel(row.week_start, row.week_end),
-      money(row.net_cash_flow, { cents: true }),
-      money(wheelPl[index].total_pl, { cents: true }),
+      money(row.option_cash_flow, { cents: true }),
+      money(wheelPl[index].option_pl, { cents: true }),
       money(gaps[index], { cents: true }),
       money(cumGaps[index], { cents: true }),
     ])
@@ -3706,7 +3954,7 @@ function drawPpd(rows, { svgId = 'chart-ppd', legendId = 'legend-ppd', tableId =
         `= ${money(row.option_pl, { cents: true })} ÷ 7`,
         `= ${perDay(row.weekly_ppd)}`,
         '',
-        'PPD to date = cumulative option P/L ÷ days since the first cycle opened',
+        'PPD to date = cumulative option P/L ÷ wheel-open days up to the end of this week',
         `= ${money(row.cum_option_pl, { cents: true })} ÷ ${row.cum_days}`,
         `= ${perDay(row.cum_ppd)}`,
       ])
@@ -3849,12 +4097,14 @@ function renderCashFlowTiles(trailing, rows, pnlSeries) {
   const host = $('cashflow-tiles');
   clear(host);
 
-  // Wheel P/L over the same range range_summary() covers -- every month in
-  // `rows`, not a fixed lookback -- so the gap tile is directly comparable.
-  // See drawCashFlowGap for the same computation applied per month.
+  // Realized P/L over the same months range_summary() covers -- every month
+  // in `rows`, not a fixed lookback -- so each tile compares like with like.
+  // The gap is options against options: dividends and account charges have
+  // no realized-option-P/L counterpart, and stock P/L has no cash-flow one.
+  // drawCashFlowGap draws the same difference week by week.
   const wheelPl = monthlyWheelPl(rows, pnlSeries);
-  const rangeWheelPl = wheelPl.reduce((sum, w) => sum + w.total_pl, 0);
-  const gap = trailing.cash_flow - rangeWheelPl;
+  const rangeOptionPl = wheelPl.reduce((sum, w) => sum + w.option_pl, 0);
+  const premiumNotRealized = trailing.option_cash_flow - rangeOptionPl;
 
   // "Reliable as monthly income" is a consistency question, not just a size
   // one -- Avg monthly income already answers "how much, typically"; this
@@ -3905,22 +4155,24 @@ function renderCashFlowTiles(trailing, rows, pnlSeries) {
       // No `tone`, deliberately: this is a timing gap, not a verdict -- a
       // large gap isn't inherently good or bad (see the chart below for why),
       // so it shouldn't be colored red/green like a win/loss figure would be.
-      label: 'Cash flow vs. wheel P/L gap',
-      value: money(gap, { cents: true }),
+      label: 'Cash in open option trades',
+      value: money(premiumNotRealized, { cents: true }),
       foot: [
-        ['Cash flow', money(trailing.cash_flow, { cents: true })],
-        ['Wheel P/L', money(rangeWheelPl, { cents: true })],
+        ['Option cash', money(trailing.option_cash_flow, { cents: true })],
+        ['Realized option P/L', money(rangeOptionPl, { cents: true })],
       ],
       formula: formula([
-        `Gap = Cash flow - Wheel realized P/L (${trailing.months_counted} month(s))`,
-        `= ${money(trailing.cash_flow, { cents: true })} - ${money(rangeWheelPl, { cents: true })}`,
-        `= ${money(gap, { cents: true })}`,
-        'Positive: cash ahead of realized P/L (open positions, dividends).',
-        'Negative: realized P/L ahead of new premium.',
+        'Cash in open option trades = Option cash - Realized option P/L',
+        `  ${trailing.months_counted} month(s) shown`,
+        `= ${money(trailing.option_cash_flow, { cents: true })} - ${money(rangeOptionPl, { cents: true })}`,
+        `= ${money(premiumNotRealized, { cents: true })}`,
+        '· Plus: premium kept on short options still open.',
+        '· Minus: what you paid for long options you still hold.',
+        '· Becomes realized P/L when those trades close.',
       ]),
     },
     {
-      label: 'Months profitable',
+      label: 'Months profitable (options + stock)',
       value: wheelDecided ? pct(wheelWinRate, 0) : '—',
       foot: wheelDecided
         ? [
@@ -3932,7 +4184,7 @@ function renderCashFlowTiles(trailing, rows, pnlSeries) {
       formula: wheelDecided
         ? formula([
             'Months profitable = Months > $0 ÷ (Months > $0 + Months < $0)',
-            '  Wheel realized P/L only, not cash timing; $0 months excluded.',
+            '  Realized option P/L + stock P/L per month; $0 months excluded.',
             `= ${wheelWins} ÷ (${wheelWins} + ${wheelLosses})`,
             `= ${pct(wheelWinRate, 0)}`,
           ])
@@ -4260,15 +4512,15 @@ function drawTickerScatter(rows) {
     const rocFormula =
       row.annualized_wheel_roc_pct === null
         ? formula([
-            'Annualized Wheel ROC = (Option P/L ÷ Avg capital) × (365 ÷ Days)',
+            'Annualized Wheel ROC = (Option P/L ÷ Avg capital) × (365 ÷ Wheel open days)',
             '',
             'N/A, no capital committed.',
           ])
         : formula([
             'x = Annualized Wheel ROC, y = Net realized P/L, area = Avg capital',
             '',
-            `Annualized Wheel ROC = (Option P/L ÷ Avg capital) × (365 ÷ Days) = ${pct(row.annualized_wheel_roc_pct)}`,
-            `Net realized P/L = Premium collected (net) + Stock P/L = ${money(row.net_realized_pl, { cents: true })}`,
+            `Annualized Wheel ROC = (Option P/L ÷ Avg capital) × (365 ÷ Wheel open days) = ${pct(row.annualized_wheel_roc_pct)}`,
+            `Net realized P/L = Option P/L (realized) + Stock P/L = ${money(row.net_realized_pl, { cents: true })}`,
             `Avg capital deployed (bubble size) = ${money(row.avg_capital)}`,
           ]);
 
@@ -4902,16 +5154,16 @@ function cycleFormulas(cycle) {
   const totalPositionRoi =
     cycle.annualized_total_position_roi_pct === null
       ? formula([
-          'Annualized Total Position ROI = (Option P/L + Stock P/L + Dividends)',
+          'Annualized Total Position ROI = (Option P/L + Open options + Stock P/L + Dividends)',
           '  ÷ Initial collateral × (365 ÷ Days active)',
           '',
           'N/A, no initial collateral committed in this cycle.',
         ])
       : formula([
-          'Total Position ROI = (Option P/L + Stock realized P/L +',
+          'Total Position ROI = (Option P/L realized + Open options + Stock realized P/L +',
           '  Stock unrealized P/L + Dividends) ÷ Initial collateral',
-          '  Excludes open long-option (hedge) P/L.',
-          `= (${money(cycle.option_realized_pl, { cents: true })} + ${money(cycle.stock_realized_pl, { cents: true })} + ${
+          "  Counts open options at today's price, hedges included.",
+          `= (${money(cycle.option_realized_pl, { cents: true })} + ${money(cycle.option_open_pl, { cents: true })} + ${money(cycle.stock_realized_pl, { cents: true })} + ${
             cycle.stock_unrealized_pl === null ? 'N/A' : money(cycle.stock_unrealized_pl, { cents: true })
           } + ${money(cycle.dividends_received, { cents: true })}) ÷ ${money(cycle.initial_collateral)}`,
           `= ${pct(cycle.total_position_roi_pct, 2)}`,
@@ -4935,7 +5187,7 @@ function cycleFormulas(cycle) {
   const premium = wheelOptionPlFormula(cycle, 'Premium (net)');
 
   const ppd = formula([
-    'PPD = (Premium collected - Closeout cost) ÷ Days active',
+    'PPD = Option P/L (realized) ÷ Days active',
     '  Option P/L only; no stock P/L.',
     `= ${money(cycle.option_realized_pl, { cents: true })} ÷ ${cycle.days_active}`,
     `= ${money(cycle.profit_per_day, { cents: true })}/day`,
@@ -5288,7 +5540,7 @@ function cycleDetail(cycle) {
           text: lot.net_adjusted_cost_basis === null ? 'N/A' : money(lot.net_adjusted_cost_basis),
           title: formula([
             'Net adjusted cost basis = Tax basis - Cycle net option cash per share',
-            '  (pro-rated to this lot). The wheel break-even, not the 1099-B basis.',
+            '  (pro-rated to this lot). The wheel breakeven, not the 1099-B basis.',
             lot.basis_known
               ? `Tax basis = ${money(lot.basis_per_share)}`
               : 'Tax basis unknown, shares pre-date this export.',
@@ -5427,25 +5679,26 @@ function renderTiles(portfolio, reconciliation) {
   const host = $('tiles');
   clear(host);
 
-  const days = portfolio.days_span;
+  const days = portfolio.open_days;
   const scale = days ? 365 / days : null;
   const wl = portfolio.wins + portfolio.losses;
 
   const tiles = [
     {
       label: 'Profit Per Day (PPD)',
-      value: money(portfolio.profit_per_day, { cents: true }) + '/day',
+      value: portfolio.profit_per_day === null ? '—' : money(portfolio.profit_per_day, { cents: true }) + '/day',
       foot: [
-        ['Realized premium', money(portfolio.option_realized_pl, { cents: true })],
-        ['Calendar days', portfolio.days_span],
+        ['Wheel option P/L (realized)', money(portfolio.wheel_option_realized_pl, { cents: true })],
+        ['Wheel open days', portfolio.open_days],
       ],
-      tone: portfolio.profit_per_day >= 0 ? 'pos' : 'neg',
+      tone: (portfolio.profit_per_day ?? 0) >= 0 ? 'pos' : 'neg',
       primary: true,
       formula: formula([
-        'Portfolio PPD = (Premium collected - Closeout cost) ÷ Days',
-        '  All cycles; option P/L only, no stock P/L.',
-        `= ${money(portfolio.option_realized_pl, { cents: true })} ÷ ${portfolio.days_span}`,
-        `= ${money(portfolio.profit_per_day, { cents: true })}/day`,
+        'Portfolio PPD = Wheel cycles\' option P/L (realized) ÷ Wheel open days',
+        '  Wheel open days: each calendar day at least one wheel cycle was open, counted once.',
+        '  Wheel cycles only (lone directional trades left out); no stock P/L.',
+        `= ${money(portfolio.wheel_option_realized_pl, { cents: true })} ÷ ${portfolio.open_days}`,
+        `= ${portfolio.profit_per_day === null ? '—' : money(portfolio.profit_per_day, { cents: true }) + '/day'}`,
       ]),
     },
     {
@@ -5457,26 +5710,51 @@ function renderTiles(portfolio, reconciliation) {
       ],
       tone: portfolio.net_realized_pl >= 0 ? 'pos' : 'neg',
       formula: formula([
-        'Net realized P/L = Premium collected (net) + Stock realized P/L',
-        '',
+        'Net realized P/L = Options closed + Stock sold',
+        '  Options closed: the option trades you closed, premium kept minus cost to close.',
+        '  Stock sold: gain or loss on shares you sold, including shares a spread left you.',
         `= ${money(portfolio.option_realized_pl, { cents: true })} + ${money(portfolio.stock_realized_pl, { cents: true })}`,
         `= ${money(portfolio.net_realized_pl, { cents: true })}`,
       ]),
     },
     {
-      label: 'Premium collected (net)',
-      value: money(portfolio.option_realized_pl, { cents: true }),
-      // Still open: credit on open short options only (CSPs, covered calls),
-      // sold but not yet realized. Open long options are a cost paid, not
-      // premium collected, so they're left out (`open_short_premium`).
+      // Every closed option trade, split into its three books so wheel
+      // premium is never mixed with spread or hedge results. The spread part
+      // includes the stock P/L of the shares its put assignment left behind.
+      label: 'Option P/L (realized)',
+      value: money(portfolio.option_realized_with_spread_shares_pl, { cents: true }),
       foot: [
-        ['Gross', money(portfolio.premium_received)],
-        ['Paid to close', money(portfolio.premium_paid)],
-        ['Still open', money(portfolio.open_short_premium)],
+        ['Wheel', money(portfolio.wheel_core_realized_pl, { cents: true })],
+        ['Spreads', money(portfolio.spread_with_shares_realized_pl || 0, { cents: true })],
+        ['Hedges', money(portfolio.hedge_realized_pl, { cents: true })],
       ],
-      tone: portfolio.option_realized_pl >= 0 ? 'pos' : 'neg',
-      formula: wheelOptionPlFormula(portfolio, 'Wheel option P/L (this tile)'),
+      tone: portfolio.option_realized_with_spread_shares_pl >= 0 ? 'pos' : 'neg',
+      formula: performanceOptionPlFormula(portfolio),
     },
+    (() => {
+      // Wheel premium only: unpaired puts and covered calls (books.wheel).
+      const wheel = (portfolio.option_books || {}).wheel || {};
+      const sold = wheel.premium_sold || 0;
+      const bought = wheel.bought_back || 0;
+      const open = wheel.open_premium || 0;
+      return {
+        label: 'Wheel premium kept',
+        value: money(portfolio.wheel_core_realized_pl, { cents: true }),
+        foot: [
+          ['Sold', money(sold)],
+          ['Bought back', money(bought)],
+          ['Still open', money(open)],
+        ],
+        tone: portfolio.wheel_core_realized_pl >= 0 ? 'pos' : 'neg',
+        formula: formula([
+          'Wheel premium kept = Premium sold + Bought back - Premium on open options',
+          `= ${money(sold, { cents: true })} + ${money(bought, { cents: true })} - ${money(open, { cents: true })}`,
+          `= ${money(portfolio.wheel_core_realized_pl, { cents: true })}`,
+          '  Puts and covered calls sold on their own; spreads and hedges excluded.',
+          `  Premium sold is after opening fees (${money(wheel.premium_sold_before_fees || 0, { cents: true })} before fees).`,
+        ]),
+      };
+    })(),
     (() => {
       // Always exactly these parts, in this order, summing to Mark-to-market
       // P&L -- realized stock P/L and dividends only appear when non-zero, so
@@ -5510,20 +5788,20 @@ function renderTiles(portfolio, reconciliation) {
       value: pct(portfolio.annualized_wheel_roc_pct),
       foot: [
         ['Return for the period', pct(portfolio.roi_on_avg_wheel_pct)],
-        ['Days', portfolio.days_span],
+        ['Wheel open days', portfolio.open_days],
       ],
       tone: (portfolio.annualized_wheel_roc_pct ?? 0) >= 0 ? 'pos' : 'neg',
       formula:
         portfolio.annualized_wheel_roc_pct === null
           ? formula([
-              'Annualized Wheel ROC = (Option P/L ÷ Avg capital) × (365 ÷ Days)',
+              'Annualized Wheel ROC = (Option P/L ÷ Avg capital) × (365 ÷ Wheel open days)',
               '',
               'N/A, no capital has been committed in this window yet.',
             ])
           : formula([
-              'Annualized Wheel ROC = (Option P/L ÷ Avg capital) × (365 ÷ Days)',
-              '  Option P/L only; excludes stock P/L.',
-              `= (${money(portfolio.option_realized_pl, { cents: true })} ÷ ${money(portfolio.avg_capital)}) × (365 ÷ ${days})`,
+              'Annualized Wheel ROC = (Wheel option P/L ÷ Wheel avg capital) × (365 ÷ Wheel open days)',
+              '  Wheel option P/L only: puts and covered calls. Excludes spreads, hedges and stock P/L.',
+              `= (${money(portfolio.wheel_option_realized_pl, { cents: true })} ÷ ${money(portfolio.wheel_avg_capital)}) × (365 ÷ ${days})`,
               `= ${pct(portfolio.roi_on_avg_wheel_pct, 2)} × ${scale.toFixed(2)}`,
               `= ${pct(portfolio.annualized_wheel_roc_pct)}`,
             ]),
@@ -5533,20 +5811,20 @@ function renderTiles(portfolio, reconciliation) {
       value: pct(portfolio.annualized_active_wheel_roc_pct),
       foot: [
         ['Return for the period', pct(portfolio.roi_on_avg_active_capital_pct)],
-        ['Days', portfolio.days_span],
+        ['Wheel open days', portfolio.open_days],
       ],
       tone: (portfolio.annualized_active_wheel_roc_pct ?? 0) >= 0 ? 'pos' : 'neg',
       formula:
         portfolio.annualized_active_wheel_roc_pct === null
           ? formula([
-              'Annualized Active Wheel ROC = (Wheel option P/L ÷ Avg active capital) × (365 ÷ Days)',
+              'Annualized Active Wheel ROC = (Wheel option P/L ÷ Avg active capital) × (365 ÷ Wheel open days)',
               '',
               'N/A, no capital backing an open CSP or CC in this window.',
             ])
           : formula([
-              'Annualized Active Wheel ROC = (Wheel option P/L ÷ Avg active capital) × (365 ÷ Days)',
+              'Annualized Active Wheel ROC = (Wheel option P/L ÷ Avg active capital) × (365 ÷ Wheel open days)',
               '  Active capital excludes shares with no covered call written.',
-              `= (${money(portfolio.option_realized_pl, { cents: true })} ÷ ${money(portfolio.avg_active_capital)}) × (365 ÷ ${days})`,
+              `= (${money(portfolio.wheel_option_realized_pl, { cents: true })} ÷ ${money(portfolio.wheel_avg_active_capital)}) × (365 ÷ ${days})`,
               `= ${pct(portfolio.annualized_active_wheel_roc_pct)}`,
             ]),
     },
@@ -5555,22 +5833,22 @@ function renderTiles(portfolio, reconciliation) {
       value: pct(portfolio.annualized_net_option_yield_pct),
       foot: [
         ['Return for the period', pct(portfolio.net_option_yield_pct, 2)],
-        ['Days', portfolio.days_span],
+        ['Wheel open days', portfolio.open_days],
       ],
       tone: (portfolio.annualized_net_option_yield_pct ?? 0) >= 0 ? 'pos' : 'neg',
       formula:
         portfolio.annualized_net_option_yield_pct === null
           ? formula([
               'Annualized Net Option Yield =',
-              '  (Option P/L ÷ Total initial collateral) × (365 ÷ Days)',
+              '  (Wheel option P/L ÷ Wheel initial collateral) × (365 ÷ Wheel open days)',
               '',
               'N/A, no initial collateral committed in this window.',
             ])
           : formula([
               'Annualized Net Option Yield =',
-              '  (Option P/L ÷ Total initial collateral) × (365 ÷ Days)',
-              '  Denominator = sum of each cycle\'s day-one capital.',
-              `= (${money(portfolio.option_realized_pl, { cents: true })} ÷ ${money(portfolio.total_initial_collateral)}) × (365 ÷ ${days})`,
+              '  (Wheel option P/L ÷ Wheel initial collateral) × (365 ÷ Wheel open days)',
+              '  Wheel option P/L only. Denominator = sum of each wheel cycle\'s day-one capital.',
+              `= (${money(portfolio.wheel_option_realized_pl, { cents: true })} ÷ ${money(portfolio.wheel_initial_collateral)}) × (365 ÷ ${days})`,
               `= ${pct(portfolio.net_option_yield_pct, 2)} × ${scale.toFixed(2)}`,
               `= ${pct(portfolio.annualized_net_option_yield_pct)}`,
             ]),
@@ -5581,22 +5859,23 @@ function renderTiles(portfolio, reconciliation) {
       foot: [
         ['Dividends', money(portfolio.dividends_received)],
         ['Stock unrealized', money(portfolio.stock_unrealized_pl)],
+        ['Open options', money(portfolio.option_open_pl)],
       ],
       tone: (portfolio.annualized_total_position_roi_pct ?? 0) >= 0 ? 'pos' : 'neg',
       formula:
         portfolio.annualized_total_position_roi_pct === null
           ? formula([
-              'Annualized Total Position ROI = (Option P/L + Stock P/L + Dividends)',
-              '  ÷ Total initial collateral × (365 ÷ Days)',
+              'Annualized Total Position ROI = (Option P/L + Open options + Stock P/L + Dividends)',
+              '  ÷ Total initial collateral × (365 ÷ Wheel open days)',
               '',
               'N/A, no initial collateral committed in this window.',
             ])
           : formula([
               'Annualized Total Position ROI =',
-              '  (Option P/L + Stock realized P/L + Stock unrealized P/L + Dividends)',
-              '  ÷ Total initial collateral × (365 ÷ Days)',
-              '  Excludes open long-option (hedge) P/L.',
-              `= (${money(portfolio.option_realized_pl, { cents: true })} + ${money(portfolio.stock_realized_pl, { cents: true })} + ${money(portfolio.stock_unrealized_pl, { cents: true })} + ${money(portfolio.dividends_received, { cents: true })}) ÷ ${money(portfolio.total_initial_collateral)} × (365 ÷ ${days})`,
+              '  (Option P/L realized + Open options + Stock realized P/L + Stock unrealized P/L + Dividends)',
+              '  ÷ Total initial collateral × (365 ÷ Wheel open days)',
+              "  Counts open options at today's price, hedges included.",
+              `= (${money(portfolio.option_realized_pl, { cents: true })} + ${money(portfolio.option_open_pl, { cents: true })} + ${money(portfolio.stock_realized_pl, { cents: true })} + ${money(portfolio.stock_unrealized_pl, { cents: true })} + ${money(portfolio.dividends_received, { cents: true })}) ÷ ${money(portfolio.total_initial_collateral)} × (365 ÷ ${days})`,
               `= ${pct(portfolio.total_position_roi_pct, 2)} × ${scale.toFixed(2)}`,
               `= ${pct(portfolio.annualized_total_position_roi_pct)}`,
             ]),
@@ -5622,7 +5901,7 @@ function renderTiles(portfolio, reconciliation) {
     {
       // Secondary/diagnostic only -- Annualized Wheel ROC above is the
       // primary performance figure. wins + losses excludes open legs and
-      // exact break-evens, so it can (and usually does) undercount total_legs;
+      // exact breakevens, so it can (and usually does) undercount total_legs;
       // spelling out "N/M closed" keeps that from reading as a mismatch.
       label: 'Win rate',
       value: pct(portfolio.win_rate_pct, 0),
@@ -5719,6 +5998,26 @@ function renderTiles(portfolio, reconciliation) {
   }
 }
 
+/** Days to expiration, or how long ago it passed when no closing trade is on file. */
+function daysToExpiryText(days) {
+  return days < 0 ? `expired ${-days}d ago` : `${days}d`;
+}
+
+function expiryWarningText(days) {
+  return days < 0
+    ? `Expired ${-days} day(s) ago, but your files have no closing trade for it yet. Add a newer export.`
+    : `Near expiration: ${days} day(s) left`;
+}
+
+/** Problems that can change the numbers: missing prices, settings, unusual trades. */
+function dataWarnings(meta) {
+  const engine = (meta.engine_warnings || [])
+    // Already covered by the unmatched-closes line.
+    .filter((warning) => !/no matching open lot/.test(warning))
+    .map((warning) => warning.replace(/^\[registry\] /, ''));
+  return [...new Set([...(meta.market_data_warnings || []), ...engine, ...(meta.settings_warnings || [])])];
+}
+
 function renderNotices(meta, reconciliation) {
   const host = $('notices');
   clear(host);
@@ -5778,6 +6077,16 @@ function renderNotices(meta, reconciliation) {
   }
   notice.appendChild(list);
   host.appendChild(notice);
+
+  const warnings = dataWarnings(meta);
+  if (warnings.length) {
+    const warningNotice = el('div', { class: 'notice' });
+    warningNotice.appendChild(el('strong', {}, 'Worth checking in your data and settings:'));
+    const warningList = el('ul');
+    for (const warning of warnings) warningList.appendChild(el('li', {}, warning));
+    warningNotice.appendChild(warningList);
+    host.appendChild(warningNotice);
+  }
 }
 
 /* --------------------------------------------------------------- open hedges
@@ -5905,10 +6214,9 @@ function renderHedgeBanner() {
  * Three separate target-related columns: CC TO EXIT (cc_to_exit, a
  * direct backend field, see ccToExitCell) and CSP TO ENTER (the ticker's
  * canonical backend result, see cspToEnterCell) are strike suggestions --
- * violet `.cc-target`, neutral, not a "met/not met" signal. Profit Target is the
- * one real pass/fail threshold, so it's colored green/red by whether last
- * price has reached it (same comparison Gap to Target already makes), not
- * violet.
+ * violet `.cc-target`, neutral, not a "met/not met" signal. Profit Target and
+ * its gap are drawn by profitTargetCell / gapToTargetCell, colored by the
+ * backend's own state.
  */
 /**
  * CC TO EXIT, the one renderer every table and card uses. All four fields
@@ -5918,8 +6226,42 @@ function renderHedgeBanner() {
  * CC, or a dash when no shares are held. The card is the T tooltip.
  */
 function ccToExitText(row) {
-  if (row.cc_to_exit != null) return money(row.cc_to_exit, { cents: true });
-  return row.cc_to_exit_label || '—';
+  if (row.cc_to_exit == null) return row.cc_to_exit_label || '—';
+  const strike = money(row.cc_to_exit, { cents: true });
+  // One call per 100 uncovered shares: say so when more than one qualifies.
+  const calls = row.cc_to_exit_calls_qualifying || 0;
+  return calls > 1 ? `${strike} (${calls} calls)` : strike;
+}
+
+/** Tone class for a Profit Target figure: the backend decides green (past a
+ * price that clears every cost) or red (losing money now); never re-derived
+ * here from price vs. target. */
+const profitTargetTone = (row) => ({ good: 'pos', bad: 'neg' })[row.profit_target_tone] || '';
+
+/** The state in words, so it never rests on color alone. Past the minimum
+ * exit is only in the tooltip (its explanation), to keep the cell narrow. */
+function profitTargetStateText(row) {
+  if (row.profit_target_status === 'reached') return 'REACHED';
+  return null;
+}
+
+/** The one Profit Target table cell (wheel/profittarget.py's result). */
+function profitTargetCell(row) {
+  const cell = el('td', { class: 'num ' + profitTargetTone(row) }, money(row.profit_target, { cents: true }));
+  const stateText = profitTargetStateText(row);
+  if (stateText) cell.appendChild(el('div', { class: 'cell-state' }, stateText));
+  if (row.profit_target_explanation) cell.title = row.profit_target_explanation;
+  return cell;
+}
+
+/** Gap to Target: "5.87% to go" or "2.10% past" on a wheel holding shares;
+ * a plain signed % to the CSP TO ENTER strike on one waiting to sell a put. */
+function gapToTargetCell(row) {
+  if (row.wheel_phase !== 'cc' || typeof row.gap_pct !== 'number') {
+    return el('td', { class: 'num' }, signedPct(row.gap_pct));
+  }
+  const text = `${Math.abs(row.gap_pct).toFixed(2)}% ${row.gap_pct > 0 ? 'to go' : 'past'}`;
+  return el('td', { class: 'num ' + profitTargetTone(row) }, text);
 }
 
 function ccToExitCell(row) {
@@ -5940,6 +6282,23 @@ function ccToExitCell(row) {
 function cspToEnterFor(ticker) {
   const entries = (state.data && state.data.csp_to_enter) || {};
   return (ticker && entries[ticker]) || null;
+}
+
+// Support holding-risk for one ticker (data.support_risk[TICKER], built in
+// wheel/supportrisk.py). The page only displays it.
+function supportRiskFor(ticker) {
+  const entries = (state.data && state.data.support_risk) || {};
+  return (ticker && entries[ticker]) || null;
+}
+
+// The Last Price cell. Its tooltip gives the support words from the backend.
+// Any warning (approaching, testing, broken) blinks; broken is red. No warning
+// is the plain price.
+function lastPriceCell(row) {
+  const risk = supportRiskFor(row.underlying);
+  let classes = 'num';
+  if (risk && risk.warning) classes += risk.state === 'broken' ? ' support-warning support-broken' : ' support-warning';
+  return el('td', { class: classes, title: risk ? risk.text : null }, money(row.last_close, { cents: true }));
 }
 
 // Sort key for a CSP TO ENTER column: the strike, or null (sorts last).
@@ -6001,18 +6360,10 @@ function wheelTargetsRow(row) {
   tr.appendChild(ccToExitCell(row));
   tr.appendChild(cspToEnterCell(row.underlying));
 
-  tr.appendChild(el('td', { class: 'num' }, money(row.last_close, { cents: true })));
+  tr.appendChild(lastPriceCell(row));
 
-  // Only the CC-phase gap is a met/not-met signal (last price closing in on
-  // a profitable exit); the CSP-phase gap is just how far below the price
-  // the CSP TO ENTER strike sits, not something to color pass/fail -- so
-  // this tone is CC-only (the gap itself shows on both).
-  const metTone = row.wheel_phase === 'cc' && typeof row.gap_pct === 'number' ? toneOf(-row.gap_pct) : '';
-  const profitTargetCell = el('td', { class: 'num ' + metTone }, money(row.profit_target, { cents: true }));
-  if (row.profit_target_explanation) profitTargetCell.title = row.profit_target_explanation;
-  tr.appendChild(profitTargetCell);
-
-  tr.appendChild(el('td', { class: 'num ' + metTone }, signedPct(row.gap_pct)));
+  tr.appendChild(profitTargetCell(row));
+  tr.appendChild(gapToTargetCell(row));
 
   // Every share really held, including ones bought before the oldest loaded
   // history file (`shares_untracked`, wheel/api.py) -- those have no known
@@ -6099,7 +6450,75 @@ function renderTradeLogHedge(entry) {
 
 /* ------------------------------------------------------ net worth & benchmark */
 
-function renderNetWorthTiles(netWorth, benchmark, wheelReturn, wheelState) {
+/** The dates a return covers, "Feb 14, 2025 to Dec 18, 2026". */
+function returnPeriod(result) {
+  return `${longDate(result.period_start)} to ${longDate(result.as_of)}`;
+}
+
+/** Under a year the backend sends the plain return, never a yearly rate. */
+function returnBasis(annualized) {
+  return annualized ? 'per year' : 'whole period, not yearly';
+}
+
+/** How a whole-account return reads: "13.4%" over a period, "18.1% per full year". */
+function accountReturnRate(result) {
+  return result.headline_is_yearly ? 'per full year' : 'total for the period';
+}
+
+/**
+ * The whole account's return for the dates selected on the page, or per full
+ * year when no dates are selected (backend `account_return`). When the account
+ * value on the range's edge isn't on file the tile shows a dash and says which
+ * value is missing, never another period's return as if it were this one's.
+ */
+function accountReturnTile(result) {
+  if (!result) return null;
+  const label = 'Whole-account return (XIRR)';
+  if (result.available) {
+    const moved = result.net_moved || 0;
+    return {
+      label,
+      value: pct(result.headline_pct, 1),
+      foot: [
+        ['Period', returnPeriod(result)],
+        ['Rate', accountReturnRate(result)],
+      ],
+      tone: (result.headline_pct ?? 0) >= 0 ? 'pos' : 'neg',
+      formula: formula([
+        `Account on ${longDate(result.period_start)}: ${money(result.start_value)}`,
+        ...(result.moves ? [`${moved < 0 ? 'Money you took out' : 'Money you added'}: ${money(Math.abs(moved))}`] : []),
+        `Account on ${longDate(result.as_of)}: ${money(result.end_value)}`,
+        `${result.gain < 0 ? 'Loss' : 'Gain'}: ${money(Math.abs(result.gain))}`,
+        `Return for the period: ${pct(result.total_return_pct, 1)}`,
+        ...(result.yearly_return_pct === null ? [] : [`Return per full year: ${pct(result.yearly_return_pct, 1)}`]),
+        '',
+        'Covers everything in the account, not only wheel trades.',
+        ...(result.moves ? ['Money you added or took out is not counted as gain or loss.'] : []),
+      ]),
+    };
+  }
+  const whole = result.since_first_value;
+  if (!result.missing_value_on) return null;
+  const missingDay = longDate(result.missing_value_on);
+  const accounts = result.missing_accounts || [];
+  return {
+    label,
+    value: '—',
+    foot: [
+      ['Needs', `account value on ${missingDay}`],
+      ...(accounts.length ? [['Missing for', accounts.join(', ')]] : []),
+      ...(whole && whole.available
+        ? [[`Since ${longDate(whole.period_start)}`, `${pct(whole.headline_pct, 1)} ${accountReturnRate(whole)}`]]
+        : []),
+    ],
+    formula: formula([
+      `To work out this return, the app needs what the account was worth on ${missingDay}.`,
+      'Your Fidelity statement for that date shows it.',
+    ]),
+  };
+}
+
+function renderNetWorthTiles(netWorth, accountReturn, wheelReturn, wheelState) {
   const host = $('networth-tiles');
   clear(host);
 
@@ -6171,9 +6590,10 @@ function renderNetWorthTiles(netWorth, benchmark, wheelReturn, wheelState) {
   // whole-account benchmark comparison below is available.
   if (wheelReturn && wheelReturn.available) {
     const events = wheelReturn.cash_flow_events || [];
-    const span = events.length ? `${events[0].date} → ${events[events.length - 1].date}` : '—';
+    const span = returnPeriod(wheelReturn);
+    const rate = returnBasis(wheelReturn.return_annualized);
     const wb = wheelReturn.benchmark;
-    const hasBench = wb && wb.xirr_pct !== null && wb.xirr_pct !== undefined;
+    const hasBench = wb && wb.return_pct !== null && wb.return_pct !== undefined;
 
     if (hasBench) {
       // One tile, one comparison: the wheel's own dated flows measured two
@@ -6181,76 +6601,68 @@ function renderNetWorthTiles(netWorth, benchmark, wheelReturn, wheelState) {
       const beat = (wheelReturn.value_added ?? 0) >= 0;
       tiles.push({
         label: 'Wheel vs. S&P 500 (XIRR)',
-        value: `${pct(wheelReturn.xirr_pct, 0)} ${beat ? '›' : '‹'} ${pct(wb.xirr_pct, 0)}`,
-        foot: [['Value added', money(wheelReturn.value_added, { cents: true })]],
+        value: `${pct(wheelReturn.return_pct, 0)} ${beat ? '›' : '‹'} ${pct(wb.return_pct, 0)}`,
+        foot: [
+          ['Value added', money(wheelReturn.value_added, { cents: true })],
+          ['Period', span],
+          ['Rate', rate],
+        ],
         tone: beat ? 'pos' : 'neg',
         formula: formula([
-          'XIRR: annualized return that accounts for when each dollar went in or out.',
-          `This wheel: ${pct(wheelReturn.xirr_pct, 1)}`,
-          `Same cash flows in SPY: ${pct(wb.xirr_pct, 1)}`,
+          'XIRR: return that accounts for when each dollar went in or out.',
+          `This wheel: ${pct(wheelReturn.return_pct, 1)}`,
+          `Same cash flows in SPY: ${pct(wb.return_pct, 1)}`,
           `Difference: ${money(wheelReturn.value_added, { cents: true })}`,
-          'Same dates on both sides. Dividends not counted.',
+          `Rate: ${rate}. Period: ${span}, whatever dates the page shows.`,
+          'Open options included. Dividends not counted on either side.',
         ]),
       });
       // One extra compact tile per additional benchmark index (QQQ, ...).
       for (const entry of (wheelReturn.benchmarks || []).slice(1)) {
-        if (entry.xirr_pct === null || entry.xirr_pct === undefined) continue;
-        const ahead = (wheelReturn.xirr_pct ?? 0) >= entry.xirr_pct;
+        if (entry.return_pct === null || entry.return_pct === undefined) continue;
+        const ahead = (entry.value_added ?? 0) >= 0;
         tiles.push({
           label: `Wheel vs. ${entry.name} (XIRR)`,
-          value: `${pct(wheelReturn.xirr_pct, 0)} ${ahead ? '›' : '‹'} ${pct(entry.xirr_pct, 0)}`,
-          foot: [['Value added', money(entry.value_added, { cents: true })]],
+          value: `${pct(wheelReturn.return_pct, 0)} ${ahead ? '›' : '‹'} ${pct(entry.return_pct, 0)}`,
+          foot: [
+            ['Value added', money(entry.value_added, { cents: true })],
+            ['Period', span],
+            ['Rate', rate],
+          ],
           tone: ahead ? 'pos' : 'neg',
           formula: formula([
-            'XIRR: annualized return that accounts for when each dollar went in or out.',
-            `This wheel: ${pct(wheelReturn.xirr_pct, 1)}`,
-            `Same cash flows in ${entry.name}: ${pct(entry.xirr_pct, 1)}`,
+            'XIRR: return that accounts for when each dollar went in or out.',
+            `This wheel: ${pct(wheelReturn.return_pct, 1)}`,
+            `Same cash flows in ${entry.name}: ${pct(entry.return_pct, 1)}`,
             `Difference: ${money(entry.value_added, { cents: true })}`,
-            'Same dates on both sides. Dividends not counted.',
+            `Rate: ${rate}. Period: ${span}, whatever dates the page shows.`,
+            'Open options included. Dividends not counted on either side.',
           ]),
         });
       }
     } else {
       tiles.push({
         label: 'Wheel-only return (XIRR)',
-        value: pct(wheelReturn.xirr_pct, 1),
+        value: pct(wheelReturn.return_pct, 1),
         foot: [
           ['Period', span],
+          ['Rate', rate],
           ['Still committed', money(wheelReturn.terminal_value)],
         ],
         tone: (wheelReturn.xirr_pct ?? 0) >= 0 ? 'pos' : 'neg',
         formula: formula([
-          'XIRR: annualized return that accounts for when each dollar went in or out',
+          'XIRR: return that accounts for when each dollar went in or out',
           '  (every option and share trade, plus what is still tied up today).',
-          `${events.length} moves, ${span}: ${pct(wheelReturn.xirr_pct, 1)}`,
-          'Not risk-adjusted. Dividends not counted.',
+          `${events.length} moves, ${span}: ${pct(wheelReturn.return_pct, 1)} (${rate})`,
+          'Open options included. Not risk-adjusted. Dividends not counted.',
+          ...(wb && wb.unavailable_reason ? [wb.unavailable_reason] : []),
         ]),
       });
     }
   }
 
-  if (benchmark.available) {
-    const events = benchmark.cash_flow_events || [];
-    const span = events.length ? `${events[0].date} → ${events[events.length - 1].date}` : '—';
-    // The S&P 500 benchmark and Value-added tiles that used to sit here were
-    // removed: both were computed almost entirely from data/accounts.json's
-    // manually-typed "opening_balances" guess (no real Positions snapshot
-    // exists that far back), so their precision was fake -- see the
-    // Wheel-only tiles above for a same-question comparison built from real
-    // transaction history instead of a guessed starting balance.
-    tiles.push({
-      label: 'Whole-account return (XIRR)',
-      value: pct(benchmark.actual.xirr_pct, 1),
-      foot: 'Entire account since the opening balance. Not a wheel figure.',
-      tone: (benchmark.actual.xirr_pct ?? 0) >= 0 ? 'pos' : 'neg',
-      formula: formula([
-        'XIRR: annualized return that accounts for when each dollar went in or out.',
-        `${events.length} moves since the opening balance, ${span},`,
-        `  ending at ${money(benchmark.actual.terminal_value)} on ${benchmark.as_of}.`,
-        'Whole account, from the accounts.json opening balance (can predate this wheel).',
-      ]),
-    });
-  }
+  const accountTile = accountReturnTile(accountReturn);
+  if (accountTile) tiles.push(accountTile);
 
   for (const tile of tiles) {
     const node = el('div', { class: 'tile' });
@@ -6383,6 +6795,9 @@ function drawNetWorthChart(benchmark) {
           color: colors[i],
         })),
         formula([
+          ...(point.accounts_counted < point.accounts_total
+            ? [`Only ${point.accounts_counted} of ${point.accounts_total} accounts have a value by this date.`]
+            : []),
           'Actual: account value from your broker.',
           '"If held in SPY": the same deposits and withdrawals, on the same',
           '  dates, invested in SPY instead.',
@@ -6414,7 +6829,7 @@ function drawNetWorthChart(benchmark) {
   );
 }
 
-function renderNetWorth(netWorth, benchmark, wheelReturn, wheelState) {
+function renderNetWorth(netWorth, benchmark, wheelReturn, wheelState, accountReturn) {
   const card = $('net-worth-card');
   const empty = $('net-worth-empty');
 
@@ -6437,7 +6852,7 @@ function renderNetWorth(netWorth, benchmark, wheelReturn, wheelState) {
 
   card.hidden = false;
   empty.hidden = true;
-  renderNetWorthTiles(netWorth, benchmark, wheelReturn, wheelState);
+  renderNetWorthTiles(netWorth, accountReturn, wheelReturn, wheelState);
 
   if (benchmark.available) {
     drawNetWorthChart(benchmark);
@@ -6949,6 +7364,14 @@ function wireFilters() {
     const on = event.currentTarget.getAttribute('aria-pressed') === 'true';
     event.currentTarget.setAttribute('aria-pressed', on ? 'false' : 'true');
     state.capitalMode = on ? 'value' : 'share';
+    queueConfigSave();
+    if (state.data) drawCapital(state.data.capital_series, state.data.net_worth);
+  });
+
+  $('capital-scale').addEventListener('click', (event) => {
+    const on = event.currentTarget.getAttribute('aria-pressed') === 'true';
+    event.currentTarget.setAttribute('aria-pressed', on ? 'false' : 'true');
+    state.capitalScale = on ? 'linear' : 'log';
     queueConfigSave();
     if (state.data) drawCapital(state.data.capital_series, state.data.net_worth);
   });
@@ -8476,7 +8899,7 @@ function renderExpirationCalendarBody(data) {
   // positions table. The bar spans the whole day / week / month; its height is
   // the total capital expiring then, split into a segment per position (height
   // proportional to that position's capital). Colour = leg family; a red edge =
-  // strike on the wrong side of break-even; a ▸ notch = in the money now.
+  // strike on the wrong side of breakeven; a ▸ notch = in the money now.
   // Same colour vocabulary as the Open option positions table: shorts blue/green,
   // long legs amber ("premium paid, not received").
   const FAMILY_COLOR = { csp: '--pos', cc: '--good', long: '--warning' };
@@ -8695,8 +9118,8 @@ function renderExpirationCalendarBody(data) {
 
         const beLine =
           p.type === 'CC'
-            ? `wheel break-even ${p.wheel_breakeven != null ? money(p.wheel_breakeven, { cents: true }) : '—'}`
-            : `break-even ${p.breakeven != null ? money(p.breakeven, { cents: true }) : '—'}`;
+            ? `wheel breakeven ${p.wheel_breakeven != null ? money(p.wheel_breakeven, { cents: true }) : '—'}`
+            : `breakeven ${p.breakeven != null ? money(p.breakeven, { cents: true }) : '—'}`;
         const OUTCOME_VERB = { ASSIGNED: 'assigned', EXPIRED: 'expired', CLOSED: 'closed' };
         attachTip(
           seg,
@@ -8704,7 +9127,7 @@ function renderExpirationCalendarBody(data) {
             (p.realized
               ? ` · ${OUTCOME_VERB[p.outcome] || 'closed'} ${p.close_date ? dayLabel(p.close_date) : ''}`
               : p.days_to_expiry != null
-                ? ` · ${p.days_to_expiry}d to expiry`
+                ? ` · ${daysToExpiryText(p.days_to_expiry)}${p.days_to_expiry < 0 ? '' : ' to expiry'}`
                 : ''),
           [
             { label: p.realized ? 'Notional' : 'Capital', value: money(p.capital) },
@@ -8728,7 +9151,7 @@ function renderExpirationCalendarBody(data) {
                 ]),
             { label: beLine, value: p.last_close != null ? `last ${money(p.last_close, { cents: true })}` : '' },
             ...(p.at_a_loss
-              ? [{ label: '⚠ ' + (p.loss_note || 'strike is past break-even'), value: '', valueClass: 'neg' }]
+              ? [{ label: '⚠ ' + (p.loss_note || 'strike is past breakeven'), value: '', valueClass: 'neg' }]
               : []),
             ...(p.earnings_soon
               ? [
@@ -8801,7 +9224,7 @@ function renderExpirationCalendarBody(data) {
   legend.appendChild(swatch('fill', FAMILY_COLOR.cc, 'CC'));
   if (anyLong) legend.appendChild(swatch('fill', FAMILY_COLOR.long, 'long leg (LP/LC)'));
   if (anyRealized) legend.appendChild(swatch('faded', FAMILY_COLOR.cc, 'faded = closed this month (assigned / called away)'));
-  if (anyLoss) legend.appendChild(swatch('outline', '--neg', 'red edge = strike past break-even'));
+  if (anyLoss) legend.appendChild(swatch('outline', '--neg', 'red edge = strike past breakeven'));
   legend.appendChild(swatch('fill', '--neg', 'red wedge = in the money now'));
   legend.appendChild(
     el(
@@ -9070,18 +9493,19 @@ const OPEN_POS_HEAD_HELP = {
     'NO QUALIFYING CSP when no put passes. Hover a cell for the math.',
   ]),
   profit_target: formula([
-    'Shares held only: fixed profitable-exit price.',
-    'Green once last price reaches it, red below.',
+    'Price that clears your cost, your breakevens and the nearest past resistance by 2%.',
+    'Minimum exit is the same without resistance.',
+    'Green: past the minimum exit. Red: below it and losing money now.',
   ]),
   gap_pct: formula([
     'Gap % = (Target - Last Price) ÷ Last Price',
     'Target: Profit Target on CC rows, the CSP TO ENTER strike on CSP rows.',
-    'Colored green/red on CC rows only.',
+    'CC rows share the Profit Target colors.',
   ]),
   breakeven: formula(['This contract alone.']),
   wheel_breakeven: formula([
-    'Whole cycle:',
-    'Wheel Breakeven = Cost Basis - Banked/share (premium, realized P/L, dividends)',
+    'Whole cycle: the price where the wheel nets $0.',
+    'At or above it, the wheel is profitable.',
   ]),
   expiration: formula(['⚠ marks a contract under 8 days from expiry.']),
   moneyness_pct: formula([
@@ -9093,7 +9517,6 @@ const OPEN_POS_HEAD_HELP = {
   cycle_id: formula(["Click the id to open that wheel's Trade Log."]),
   days_to_earnings: formula([
     'Next report date; within 14 days the cell turns amber with ⚠.',
-    'Override in data/earnings.json.',
   ]),
 };
 
@@ -9112,7 +9535,7 @@ const OP_TYPE_LABEL = {
   LC: 'Long call, protective hedge or directional (premium paid)',
 };
 
-// The break-even math, spelled out with this row's own numbers, per type --
+// The breakeven math, spelled out with this row's own numbers, per type --
 // same 3-line formula/substitution/result shape as the other target tooltips.
 // Derived from breakeven itself (rather than a separately-carried
 // premium/share field) since breakeven already encodes it: e.g. a CSP's
@@ -9152,17 +9575,15 @@ function positionBreakevenMath(row) {
   return [];
 }
 
-// Wheel breakeven = cost basis - (banked P/L per share). Read backwards from
-// the two numbers already on screen (Cost Basis column, Wheel Breakeven cell)
-// rather than re-deriving the banked total, which the row doesn't carry.
+// Wheel breakeven: the share price where the whole wheel nets $0 (api.py
+// _wheel_breakeven picks the figure). The row carries only the result, so the math
+// names the rule rather than re-deriving either figure.
 // Returns a lines array, same convention as positionBreakevenMath.
 function wheelBreakevenMath(row) {
-  if (row.wheel_breakeven == null || row.cost_basis == null) return [];
+  if (row.wheel_breakeven == null) return [];
   const fmt = (n) => money(n, { cents: true });
-  const bankedPerShare = row.cost_basis - row.wheel_breakeven;
   return [
-    'Wheel breakeven = cost basis - banked/share (premium, realized P/L, dividends)',
-    `= ${fmt(row.cost_basis)} - ${fmt(bankedPerShare)}`,
+    'Share price where the whole wheel nets $0.',
     `= ${fmt(row.wheel_breakeven)}`,
   ];
 }
@@ -9209,24 +9630,13 @@ function openPositionRow(row, isGroupStart, groupSize) {
   const strikeCell = el('td', { class: 'num' }, money(row.strike, { cents: true }));
 
   // CC TO EXIT / CSP TO ENTER / Profit Target, all the backend's
-  // already-computed numbers (ccToExitCell / cspToEnterCell /
-  // profit_target_explanation in wheel/api.py). The first two are strike
-  // suggestions (violet, neutral); Profit Target is the one real pass/fail
-  // threshold, colored green/red by whether last price has reached it.
+  // already-computed numbers. The first two are strike suggestions (violet,
+  // neutral); Profit Target carries the backend's state.
   const strikeFloorCell = ccToExitCell(row);
   const cspEntryCell = cspToEnterCell(row.underlying);
 
-  const metTone =
-    row.wheel_phase === 'cc' && row.profit_target != null && row.last_close != null
-      ? toneOf(row.last_close - row.profit_target)
-      : '';
-  const profitTargetCell = el('td', { class: 'num ' + metTone }, money(row.profit_target, { cents: true }));
-  if (row.profit_target_explanation) profitTargetCell.title = row.profit_target_explanation;
-
-  // Same figure and tone as the Profit Target cell above -- how far last
-  // price sits from it, CC-phase only (a CSP row has no Profit Target to gap
-  // against).
-  const gapCell = el('td', { class: 'num ' + metTone }, signedPct(row.gap_pct));
+  const targetCell = profitTargetCell(row);
+  const gapCell = gapToTargetCell(row);
 
   // Expiration, formatted the same as the Earnings column (longDate: "Sep
   // 19, 2026") plus the weekday and days-left, with a warning glyph when the
@@ -9236,12 +9646,12 @@ function openPositionRow(row, isGroupStart, groupSize) {
   const expCell = el('td', { class: 'num' + (nearExpiry ? ' op-near-expiry' : '') });
   if (row.expiration) {
     const dow = parseDay(row.expiration).toLocaleDateString('en-US', { weekday: 'short' });
-    expCell.appendChild(document.createTextNode(`${longDate(row.expiration)} · ${dow} · ${row.days_to_expiry}d`));
+    expCell.appendChild(document.createTextNode(`${longDate(row.expiration)} · ${dow} · ${daysToExpiryText(row.days_to_expiry)}`));
     if (nearExpiry) {
       expCell.appendChild(
         el(
           'span',
-          { class: 'op-expiry-warn', title: `Near expiration: ${row.days_to_expiry} day(s) left` },
+          { class: 'op-expiry-warn', title: expiryWarningText(row.days_to_expiry) },
           ' ⚠'
         )
       );
@@ -9251,7 +9661,7 @@ function openPositionRow(row, isGroupStart, groupSize) {
   }
 
   // Average per-share cost basis of the cycle's currently-held shares -- what
-  // the CC break-even (cost_basis - premium/share) is built from. Blank for a
+  // the CC breakeven (cost_basis - premium/share) is built from. Blank for a
   // share-less CSP wheel or a cycle holding shares with unknown basis.
   const costBasisCell = el(
     'td',
@@ -9260,15 +9670,15 @@ function openPositionRow(row, isGroupStart, groupSize) {
   );
   costBasisCell.title = 'Average cost basis per share of the wheel\'s currently-held shares.';
 
-  // The two break-even cells carry different signals. Position break-even is
-  // this trade alone: last price vs. its own break-even, with a short put/call
+  // The two breakeven cells carry different signals. Position breakeven is
+  // this trade alone: last price vs. its own breakeven, with a short put/call
   // favorable above it and a long put favorable below it (a long call is
-  // favorable above it, same side as the shorts). Wheel break-even is the
+  // favorable above it, same side as the shorts). Wheel breakeven is the
   // whole cycle: last price vs. the wheel's cost basis net of everything
-  // banked so far (for a share-less CSP wheel, which has no wheel break-even,
-  // its own position break-even stands in). No color without a reference and
+  // banked so far (for a share-less CSP wheel, which has no wheel breakeven,
+  // its own position breakeven stands in). No color without a reference and
   // a price -- and a standalone directional long (no wheel behind it) stays
-  // uncolored on the wheel cell: its break-even isn't a wheel-profit signal.
+  // uncolored on the wheel cell: its breakeven isn't a wheel-profit signal.
   const positionFavorable =
     row.breakeven === null || row.breakeven === undefined ||
     row.last_close === null || row.last_close === undefined
@@ -9292,8 +9702,8 @@ function openPositionRow(row, isGroupStart, groupSize) {
     wheelUnderwater === null
       ? null
       : wheelUnderwater
-        ? 'Whole wheel underwater (last price below the wheel break-even).'
-        : 'Whole wheel in profit (last price above the wheel break-even).';
+        ? 'Whole wheel underwater (last price below the wheel breakeven).'
+        : 'Whole wheel in profit (last price above the wheel breakeven).';
   // Appends the shared wheel-status caveat as its own trailing line, blank
   // line first -- the "formula, then a blank line, then one caveat" shape --
   // instead of the old single run-on sentence.
@@ -9356,7 +9766,7 @@ function openPositionRow(row, isGroupStart, groupSize) {
     ? 'Strike vs. last price. In-the-money (green) is where a long put/call has intrinsic value.'
     : 'Strike vs. last price. Positive = out-of-the-money cushion; negative = in-the-money (assignment risk).';
 
-  const lastCloseCell = el('td', { class: 'num' }, money(row.last_close, { cents: true }));
+  const lastCloseCell = lastPriceCell(row);
   const lastClosePctCell = el('td', { class: 'num ' + toneOf(row.last_close_pct) }, signedPct(row.last_close_pct));
 
   const qtyCell = el('td', { class: 'num' }, row.signed_contracts == null ? '—' : row.signed_contracts);
@@ -9386,7 +9796,7 @@ function openPositionRow(row, isGroupStart, groupSize) {
   tr.appendChild(cspEntryCell);
   tr.appendChild(lastCloseCell);
   tr.appendChild(lastClosePctCell);
-  tr.appendChild(profitTargetCell);
+  tr.appendChild(targetCell);
   tr.appendChild(gapCell);
   tr.appendChild(costBasisCell);
   tr.appendChild(beCell);
@@ -9589,7 +9999,7 @@ function recommendedBtcRow(row) {
   }
   tr.appendChild(netCell);
 
-  tr.appendChild(el('td', { class: 'num' }, money(row.last_close, { cents: true })));
+  tr.appendChild(lastPriceCell(row));
   tr.appendChild(el('td', { class: 'num' }, money(row.strike, { cents: true })));
   tr.appendChild(el('td', { class: 'num' }, row.signed_contracts == null ? '—' : row.signed_contracts));
 
@@ -9620,12 +10030,12 @@ function recommendedBtcRow(row) {
   const expCell = el('td', { class: 'num' + (nearExpiry ? ' op-near-expiry' : '') });
   if (row.expiration) {
     const dow = parseDay(row.expiration).toLocaleDateString('en-US', { weekday: 'short' });
-    expCell.appendChild(document.createTextNode(`${longDate(row.expiration)} · ${dow} · ${row.days_to_expiry}d`));
+    expCell.appendChild(document.createTextNode(`${longDate(row.expiration)} · ${dow} · ${daysToExpiryText(row.days_to_expiry)}`));
     if (nearExpiry) {
       expCell.appendChild(
         el(
           'span',
-          { class: 'op-expiry-warn', title: `Near expiration: ${row.days_to_expiry} day(s) left` },
+          { class: 'op-expiry-warn', title: expiryWarningText(row.days_to_expiry) },
           ' ⚠'
         )
       );
@@ -9813,7 +10223,7 @@ function renderCcCandidates() {
 
     tr.appendChild(el('td', { class: 'num' }, money(row.breakeven, { cents: true })));
     tr.appendChild(el('td', { class: 'num' }, money(row.wheel_breakeven, { cents: true })));
-    tr.appendChild(el('td', { class: 'num' }, money(row.last_close, { cents: true })));
+    tr.appendChild(lastPriceCell(row));
     tr.appendChild(el('td', { class: 'num' }, money(row.cost_basis_per_share, { cents: true })));
 
     // Total gain/loss on the shares vs. raw cost basis, marked to the last
@@ -10138,7 +10548,7 @@ function earningsCell(row) {
       dte >= 0
         ? `${row.earnings_date} · ${dte}d away` +
           (soon ? ', within 14 days: hold off on writing here' : '')
-        : `${row.earnings_date} · reported ${-dte}d ago (earnings.json is stale)`;
+        : `${row.earnings_date} · reported ${-dte}d ago, next date not known yet`;
     if (soon) {
       cell.appendChild(
         el('span', { class: 'earnings-warn-icon', title: `Earnings in ${dte} day(s)` }, ' ⚠')
@@ -10271,14 +10681,14 @@ function renderCspCandidates(available) {
     );
 
     const moCell = el('td', { class: 'num' }, pct(row.monthly_premium_pct, 2));
-    moCell.title = 'Gross premium ÷ avg collateral, per 30 days, over this ticker\'s past wheels.';
+    moCell.title = 'Premium sold (after opening fees) ÷ avg collateral, per 30 days, over this ticker\'s past wheels.';
     tr.appendChild(moCell);
 
     const ppdCell = el('td', { class: 'num' }, row.ppd === null || row.ppd === undefined ? '—' : money(row.ppd, { cents: true }) + '/day');
     ppdCell.title = 'Blended profit-per-day: total option P/L ÷ total days active, past wheels.';
     tr.appendChild(ppdCell);
 
-    tr.appendChild(el('td', { class: 'num' }, money(row.last_close, { cents: true })));
+    tr.appendChild(lastPriceCell(row));
 
     tr.appendChild(el('td', { class: 'num' }, row.wheels));
 
@@ -10325,11 +10735,15 @@ function drawTradeLogBridge(entry) {
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
 
   const runs = steps.map((s) => s.running);
-  let lo = Math.min(0, ...runs);
-  let hi = Math.max(0, ...runs);
-  const pad = (hi - lo) * 0.14 || 1;
-  lo -= pad;
-  hi += pad;
+  const dataLo = Math.min(0, ...runs);
+  const dataHi = Math.max(0, ...runs);
+  // Round gridlines ($0, $10k, ...): the axis ends on the first round step
+  // that leaves room for the bar labels (about 5% of the range), so it never
+  // labels empty padding with an odd figure such as "$53k".
+  const tickStep = niceStep(dataHi - dataLo || 1, 5);
+  const room = (dataHi - dataLo) * 0.05;
+  const lo = dataLo < 0 ? Math.floor((dataLo - room) / tickStep) * tickStep : 0;
+  const hi = Math.ceil((dataHi + room) / tickStep) * tickStep || tickStep;
   const y = (v) => margin.top + (1 - (v - lo) / (hi - lo)) * (height - margin.top - margin.bottom);
   const colX = (j) => margin.left + (j + 0.5) * colW;
 
@@ -10341,8 +10755,7 @@ function drawTradeLogBridge(entry) {
   const acctMoney = (v) => (v < 0 ? `(${compactMoney(-v)})` : compactMoney(v));
   const acctMoneyFull = (v) => (v < 0 ? `(${money(-v)})` : money(v));
 
-  for (let i = 0; i <= 4; i += 1) {
-    const v = lo + ((hi - lo) * i) / 4;
+  for (let v = lo; v <= hi + tickStep / 1e6; v += tickStep) {
     const gy = y(v);
     g.appendChild(
       svgEl('line', {
@@ -10465,15 +10878,9 @@ function drawTradeLogPpd(entry) {
   });
 }
 
-// The math behind one row's running_profit_target: the highest of this
-// row's cost basis, breakeven (the lots' own) and wheel breakeven,
-// cushioned -- the same three-way floor as the summary's Profit Target and
-// wheel/api.py's per-row loop, so this never re-derives which one wins,
-// only formats the numbers the backend already picked between. `fmt` lets
-// the chart (priceLabel) and the ledger table (perShare) share this one
-// source. This is the Profit Target concept only -- CC TO EXIT and
-// CSP TO ENTER have no historical per-row series.
-function runningProfitTargetFormulaLines(row, entry, fmt) {
+// The math behind one ledger row's minimum exit: formats the inputs the
+// backend already picked between (wheel/profittarget.py `minimum_exit`).
+function minimumExitFormulaLines(row, entry, fmt) {
   const inputs = [
     ['cost basis', row.running_cost_basis],
     ['breakeven', row.running_lot_break_even],
@@ -10481,70 +10888,118 @@ function runningProfitTargetFormulaLines(row, entry, fmt) {
   ].filter(([, value]) => typeof value === 'number');
   const [winner, floorValue] = inputs.reduce((best, item) => (item[1] > best[1] ? item : best), inputs[0]);
   return [
-    `Profit Target = max(${inputs.map(([label]) => label).join(', ')}) × ${(1 + entry.profit_target_cushion_pct / 100).toFixed(2)}, rounded up to $0.50`,
-    `Floor = max(${inputs.map(([, value]) => fmt(value)).join(', ')}) = ${fmt(floorValue)} (${winner})`,
-    `= ${fmt(floorValue)} × ${(1 + entry.profit_target_cushion_pct / 100).toFixed(2)} = ${fmt(row.running_profit_target)}`,
+    `Minimum exit = max(${inputs.map(([label]) => label).join(', ')}) × ${(1 + entry.profit_target_cushion_pct / 100).toFixed(2)}, rounded up to $0.50`,
+    `Highest = max(${inputs.map(([, value]) => fmt(value)).join(', ')}) = ${fmt(floorValue)}`,
+    `= ${fmt(floorValue)} × ${(1 + entry.profit_target_cushion_pct / 100).toFixed(2)} = ${fmt(row.running_minimum_exit)}`,
+    '',
+    `Set by: ${winner}`,
   ];
 }
 
 /**
- * Break-even after every transaction, in ledger order -- the same
- * `running_break_even` column from the table above, drawn as a line so the
- * grind down (premium coming in) and the jumps (shares bought) read at a
- * glance. A dashed rule marks the current stock price; the last point is the
- * wheel's Break-even price. Hidden when the wheel never holds a whole share.
+ * Split the area between a plotted polyline and a horizontal reference level
+ * into runs that each sit wholly on one side of the reference. Geometry only:
+ * it compares the already-plotted values to the reference, never derives a
+ * price.
+ *
+ * `xs` are the polyline's x positions, `values` its y values (same length,
+ * all finite), `reference` the horizontal level. A vertex at or below the
+ * reference is 'below' (the line is at or under it); above it is 'above'.
+ * Where a segment crosses the reference, the crossing point is linearly
+ * interpolated, so each run starts and ends exactly on the reference and no
+ * run ever spills to the other side of either line.
+ *
+ * Returns [{ side: 'above' | 'below', points: [[x, value], ...] }], each run's
+ * points tracing the polyline left to right; close the polygon back along
+ * `reference` to fill it.
+ */
+function bandRunsAgainstLevel(xs, values, reference) {
+  const sideOf = (v) => (v > reference ? 'above' : 'below');
+  const runs = [];
+  let run = { side: sideOf(values[0]), points: [[xs[0], values[0]]] };
+  for (let i = 1; i < values.length; i++) {
+    const side = sideOf(values[i]);
+    if (side !== run.side) {
+      // Sides differ, so values[i - 1] !== values[i] and the divisor is
+      // non-zero; t is in [0, 1].
+      const t = (values[i - 1] - reference) / (values[i - 1] - values[i]);
+      const crossX = xs[i - 1] + t * (xs[i] - xs[i - 1]);
+      run.points.push([crossX, reference]);
+      runs.push(run);
+      run = { side, points: [[crossX, reference]] };
+    }
+    run.points.push([xs[i], values[i]]);
+  }
+  runs.push(run);
+  return runs;
+}
+
+/**
+ * Breakeven price over time for the one wheel on screen: a step line (the
+ * breakeven only changes when a transaction happens), today's share price
+ * and the Profit Target as horizontal dashed lines, and shading between the
+ * breakeven line and today's price.
+ *
+ * Everything plotted comes from the backend: `break_even_history` (one point
+ * per ledger date, the day's final breakeven, with each transaction's own
+ * before/after figures for the tooltip -- see `_break_even_history` in
+ * wheel/api.py), `current_price`, `profit_target` and the gap figures. The
+ * only work here is geometry. Hidden when the wheel never held a whole share.
  */
 function drawTradeLogBreakeven(entry) {
   const host = $('tradelog-breakeven');
   const svg = $('chart-tradelog-breakeven');
   const legend = $('legend-tradelog-breakeven');
+  const summary = $('tradelog-breakeven-summary');
   if (legend) clear(legend);
-  const rows = (entry.transactions || []).filter(
-    (r) => typeof r.running_break_even === 'number'
-  );
-  if (rows.length < 2) {
+  if (summary) clear(summary);
+  const history = entry.break_even_history || [];
+  const plotted = history.filter((p) => typeof p.break_even === 'number');
+  if (!plotted.length) {
     host.hidden = true;
     clear(svg);
     return;
   }
   host.hidden = false;
 
-  const be = rows.map((r) => r.running_break_even);
-  // Profit Target only -- set alongside running_break_even server-side
-  // (wheel/api.py), so this is numeric everywhere `be` is -- except the rare
-  // case where the "now" pin couldn't compute a target for the very last
-  // row; handled as a gap below. CC TO EXIT / CSP TO ENTER have
-  // no historical series, so there's nothing else to plot here.
-  const target = rows.map((r) => r.running_profit_target);
   const cur = typeof entry.current_price === 'number' ? entry.current_price : null;
+  const target = typeof entry.profit_target === 'number' ? entry.profit_target : null;
+  const lastPoint = history[history.length - 1];
+  const latestBe = typeof entry.break_even_price === 'number' ? entry.break_even_price : null;
+  const priceLabel = (v) => (v < 0 ? '-$' : '$') + Math.abs(v).toFixed(2);
+  // A breakeven only exists while a whole share is held.
+  const beLabel = (v) => (typeof v === 'number' ? priceLabel(v) : 'No shares held');
+  const beValue = (v) => (typeof v === 'number' ? priceLabel(v) : '—');
 
+  // The readout is about today's position, so a wheel holding no shares
+  // (closed, or between share lots) shows the history alone.
+  if (summary) {
+    summary.hidden = typeof entry.break_even_price !== 'number';
+    if (!summary.hidden) renderBreakevenSummary(summary, entry, priceLabel);
+  }
+
+  // ---- y domain -------------------------------------------------------------
   // A pathological opener (a token 1-share buy while big puts are sold) can
-  // throw break-even to a wild negative for a row or two. Scale the y-axis to
-  // the bulk of the series with a median/MAD clamp so those outliers sit at the
+  // throw breakeven to a wild value for a day or two. Scale the axis to the
+  // bulk of the series with a median/MAD clamp so those outliers sit at the
   // edge instead of flattening everything meaningful; the line is clipped to
-  // the plot so it never spills, and off-scale dots are simply not drawn.
+  // the plot so it never spills.
+  const be = plotted.map((p) => p.break_even);
   const sorted = [...be].sort((a, b) => a - b);
   const med = sorted[sorted.length >> 1];
   const devs = sorted.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
   const mad = devs[devs.length >> 1] || Math.abs(med) * 0.1 || 1;
   const within = be.filter((v) => Math.abs(v - med) <= 6 * mad);
-  // Target is always >= break-even by construction, so folding it into the
-  // same outlier-clamped domain only ever raises `hi`.
-  const targetWithin = target.filter((v) => typeof v === 'number' && Math.abs(v - med) <= 6 * mad);
-  let lo = Math.min(...within, ...targetWithin, cur === null ? Infinity : cur);
-  let hi = Math.max(...within, ...targetWithin, cur === null ? -Infinity : cur);
-  if (!isFinite(lo) || !isFinite(hi)) {
-    lo = Math.min(...be);
-    hi = Math.max(...be);
-  }
-  const pad = (hi - lo) * 0.12 || 1;
+  const refs = [cur, target].filter((v) => v !== null);
+  let lo = Math.min(...within, ...refs);
+  let hi = Math.max(...within, ...refs);
+  const pad = (hi - lo) * 0.12 || Math.abs(hi) * 0.05 || 1;
   lo -= pad;
   hi += pad;
 
-  const margin = { top: 14, right: 58, bottom: 30, left: 62 };
+  const margin = { top: 14, right: 72, bottom: 30, left: 62 };
   const width = chartWidth(svg);
   const height = 260;
-  const priceLabel = (v) => (v < 0 ? '-$' : '$') + Math.abs(v).toFixed(2);
   const { group, plotWidth, plotHeight, y } = frame(svg, {
     width,
     height,
@@ -10554,328 +11009,385 @@ function drawTradeLogBreakeven(entry) {
     yFormat: priceLabel,
   });
 
-  // Clip the line to the plot box so a far-off-scale segment can't draw over
-  // the axis labels.
   const clipId = 'tlbe-clip';
   const defs = svgEl('defs');
   const clip = svgEl('clipPath', { id: clipId });
-  clip.appendChild(
-    svgEl('rect', { x: margin.left, y: margin.top, width: plotWidth, height: plotHeight })
-  );
+  clip.appendChild(svgEl('rect', { x: margin.left, y: margin.top, width: plotWidth, height: plotHeight }));
   defs.appendChild(clip);
   svg.insertBefore(defs, svg.firstChild);
 
-  const slot = plotWidth / rows.length;
-  const centers = rows.map((_, i) => margin.left + slot * (i + 0.5));
+  // ---- x scale: real dates ----------------------------------------------------
+  // The last step runs on to the date the data goes through (today for an
+  // open wheel), so the current breakeven reads as a level that still holds.
+  const through =
+    entry.break_even_history_through && entry.break_even_history_through > lastPoint.date
+      ? entry.break_even_history_through
+      : lastPoint.date;
+  const tMin = parseDay(history[0].date).getTime();
+  const tMax = parseDay(through).getTime();
+  const x = (iso) =>
+    margin.left + (tMax === tMin ? plotWidth / 2 : ((parseDay(iso).getTime() - tMin) / (tMax - tMin)) * plotWidth);
+  const stepEnd = history.map((p, i) => x(i + 1 < history.length ? history[i + 1].date : through));
+
+  // Contiguous stretches with a breakeven, each as step-line vertices
+  // [x, value]: flat from a point's date to the next point's date, then a
+  // vertical jump. A day that ended holding under a whole share breaks it.
+  const runs = [];
+  let run = null;
+  history.forEach((p, i) => {
+    if (typeof p.break_even !== 'number') {
+      run = null;
+      return;
+    }
+    if (!run) runs.push((run = []));
+    run.push([x(p.date), p.break_even], [stepEnd[i], p.break_even]);
+  });
+
   const lineColor = cssVar('--series-1');
-  const clampY = (v) => y(Math.max(lo, Math.min(hi, v)));
-  const lastVal = be[be.length - 1];
-  let lastTargetIdx = -1;
-  for (let i = target.length - 1; i >= 0; i--) {
-    if (typeof target[i] === 'number') {
-      lastTargetIdx = i;
-      break;
-    }
-  }
-
-  // ---- under-water / cushion state ----------------------------------------
-  // "Under water" = the stock now sits BELOW this wheel's current break-even,
-  // so selling here books a loss. "Above water" = at or above it, a
-  // realized-if-sold cushion. Shade the band between the two references and
-  // badge it -- a red ⚠ warning under water, a green 🙂 above.
-  let water = null; // 'under' | 'above' | null
-  if (cur !== null && Number.isFinite(lastVal)) {
-    water = cur < lastVal ? 'under' : 'above';
-    const waterColor = water === 'under' ? cssVar('--neg') : cssVar('--good');
-    const yNow = clampY(cur);
-    const yBe = clampY(lastVal);
-    group.appendChild(
-      svgEl('rect', {
-        x: margin.left,
-        y: Math.min(yNow, yBe),
-        width: plotWidth,
-        height: Math.max(Math.abs(yNow - yBe), 1),
-        fill: waterColor,
-        'fill-opacity': water === 'under' ? 0.16 : 0.1,
-      })
-    );
-    const gap = Math.abs(cur - lastVal);
-    // Total dollars across the shares actually held, not the per-share price
-    // gap -- "$0.98 above break-even" reads as trivial when it's really
-    // hundreds of dollars across a real position. The % is that gap as a
-    // share of the break-even price itself (a return-on-cost reading).
-    const gapTotal = gap * (entry.shares_held || 0);
-    const gapPct = lastVal ? (100 * gap) / Math.abs(lastVal) : null;
-    const icon = water === 'under' ? '⚠' : '🙂';
-    group.appendChild(
-      svgEl(
-        'text',
-        {
-          class: `be-water-badge be-water-${water}`,
-          x: margin.left + 8,
-          y: margin.top + 18,
-          'text-anchor': 'start',
-        },
-        `${icon} ${money(gapTotal)} (${pct(gapPct)}) ${water === 'under' ? 'below' : 'above'} break-even`
-      )
-    );
-  }
-
-  // ---- distance to profit target ---------------------------------------------------
-  // Same $ + % readout, against the Profit Target line instead of Break-even,
-  // and the same red/green treatment (reusing .be-water-under/.be-water-above):
-  // red while still short of it, green with a distinct 🎯 once reached. Only
-  // drawn where a target exists (see the chart caveat: CSP-phase wheels have
-  // no historical target line, so no badge either). Stacks under the
-  // break-even badge when both are shown.
-  if (cur !== null && lastTargetIdx >= 0) {
-    const targetVal = target[lastTargetIdx];
-    const atTarget = cur >= targetVal;
-    const tGap = Math.abs(cur - targetVal);
-    const tGapTotal = tGap * (entry.shares_held || 0);
-    const tGapPct = targetVal ? (100 * tGap) / Math.abs(targetVal) : null;
-    group.appendChild(
-      svgEl(
-        'text',
-        {
-          class: `be-water-badge ${atTarget ? 'be-water-above' : 'be-water-under'}`,
-          x: margin.left + 8,
-          y: margin.top + (water !== null ? 36 : 18),
-          'text-anchor': 'start',
-        },
-        `${atTarget ? '🎯' : '↗'} ${money(tGapTotal)} (${pct(tGapPct)}) ${atTarget ? 'above' : 'below'} profit target`
-      )
-    );
-  }
-
-  // Current stock price -- the gap between this and the line is what is left to
-  // recover. Drawn red and bold so "where we are now" reads at a glance.
-  if (cur !== null && cur >= lo && cur <= hi) {
-    const cy = y(cur);
-    group.appendChild(
-      svgEl('line', {
-        x1: margin.left,
-        x2: margin.left + plotWidth,
-        y1: cy,
-        y2: cy,
-        stroke: cssVar('--neg'),
-        'stroke-width': 2.5,
-        'stroke-dasharray': '6 3',
-      })
-    );
-    // Just the price -- the legend below already labels this line "Now".
-    const nowX = margin.left + plotWidth + 4;
-    group.appendChild(
-      svgEl('text', { class: 'be-now-label', x: nowX, y: cy + 4, 'text-anchor': 'start' }, priceLabel(cur))
-    );
-  }
-
-  group.appendChild(
-    svgEl('path', {
-      d: 'M' + centers.map((cx, i) => `${cx},${y(be[i])}`).join('L'),
-      fill: 'none',
-      stroke: lineColor,
-      'stroke-width': 2.5,
-      'stroke-linejoin': 'round',
-      'stroke-linecap': 'round',
-      'clip-path': `url(#${clipId})`,
-    })
-  );
-
-  rows.forEach((r, i) => {
-    const cx = centers[i];
-    if (be[i] >= lo && be[i] <= hi) {
-      group.appendChild(svgEl('circle', { cx, cy: y(be[i]), r: 2.2, fill: lineColor }));
-    }
-    const hit = svgEl('circle', { cx, cy: clampY(be[i]), r: 7, fill: 'transparent' });
-    attachTip(
-      hit,
-      `${r.type} · ${r.date}`,
-      [
-        { label: 'Break-even after this fill', value: priceLabel(r.running_break_even) },
-        { label: 'Cumulative cash flow', value: money(r.running_cash_flow, { cents: true }) },
-      ],
-      formula([
-        'Break-even = minus Cumulative cash flow ÷ shares held',
-        `= ${money(-r.running_cash_flow, { cents: true })} ÷ shares held`,
-        `= ${priceLabel(r.running_break_even)}`,
-      ])
-    );
-    group.appendChild(hit);
-  });
-
-  // Endpoint = the summary's Break-even price.
-  const lastCx = centers[centers.length - 1];
-  const lastCy = clampY(lastVal);
-  const targetCy = lastTargetIdx >= 0 ? clampY(target[lastTargetIdx]) : null;
-  // Break-even's label position is unchanged from before this line existed
-  // (it already coexists with the "now" price tag below it) -- when target
-  // sits close to break-even in price, push target's label further up
-  // instead, since target is always >= break-even (positive cushion) and so
-  // already stacks above it.
-  const beLabelY = lastCy - 8;
-  let targetLabelY = targetCy !== null ? targetCy - 8 : null;
-  if (targetLabelY !== null && beLabelY - targetLabelY < 14) {
-    targetLabelY = beLabelY - 14;
-  }
-  group.appendChild(
-    svgEl('circle', {
-      cx: lastCx,
-      cy: lastCy,
-      r: 4.5,
-      fill: lineColor,
-      stroke: cssVar('--surface-1'),
-      'stroke-width': 2,
-    })
-  );
-  group.appendChild(
-    svgEl(
-      'text',
-      {
-        // .be-value, not the shared .chart-endpoint-value: this label is its
-        // own line's color (blue), not the violet "key figure" treatment --
-        // now that the Target line also ends here, sharing violet with it
-        // made the two endpoints unreadable together.
-        class: 'chart-endpoint-value be-value',
-        x: Math.min(lastCx + 8, margin.left + plotWidth + margin.right - 4),
-        y: beLabelY,
-        'text-anchor': lastCx + 8 > margin.left + plotWidth ? 'end' : 'start',
-      },
-      priceLabel(lastVal)
-    )
-  );
-
-  // ---- profit target line ---------------------------------------------------------
-  // Only drawn where a target exists (the wheel's CC/share-holding history --
-  // CSP TO ENTER and CC TO EXIT are current-state numbers, not
-  // something the ledger can reconstruct historically). Split into
-  // contiguous segments so a stray gap can't corrupt the path.
   const targetColor = cssVar('--target');
-  const targetSegments = [];
-  let seg = [];
-  target.forEach((v, i) => {
-    if (typeof v === 'number') {
-      seg.push(i);
-    } else if (seg.length) {
-      targetSegments.push(seg);
-      seg = [];
-    }
-  });
-  if (seg.length) targetSegments.push(seg);
+  const nowColor = cssVar('--neg');
 
-  for (const idxs of targetSegments) {
+  // ---- shading ----------------------------------------------------------------
+  // Only the area between the breakeven line and today's price: red where
+  // breakeven sits above today's price (selling now at that point's
+  // breakeven would be a loss), green where it sits at or below it. Steps
+  // cross the price on their vertical jumps, so no fill ever lands on the
+  // wrong side of either line.
+  const shadedSides = new Set();
+  if (cur !== null) {
+    const yNow = y(cur);
+    for (const vertices of runs) {
+      const bands = bandRunsAgainstLevel(
+        vertices.map((v) => v[0]),
+        vertices.map((v) => v[1]),
+        cur
+      );
+      for (const band of bands) {
+        // A run that only touches the price line has no area to fill.
+        if (band.points.every(([, v]) => v === cur)) continue;
+        const underWater = band.side === 'above';
+        shadedSides.add(band.side);
+        const outline = band.points.map(([px, v]) => `${px},${y(v)}`);
+        const first = band.points[0][0];
+        const last = band.points[band.points.length - 1][0];
+        group.appendChild(
+          svgEl('path', {
+            class: `be-water-fill be-water-fill-${underWater ? 'under' : 'above'}`,
+            d: `M${first},${yNow}L${outline.join('L')}L${last},${yNow}Z`,
+            fill: underWater ? nowColor : cssVar('--good'),
+            'fill-opacity': underWater ? 0.16 : 0.1,
+            stroke: 'none',
+            'clip-path': `url(#${clipId})`,
+          })
+        );
+      }
+    }
+  }
+
+  // ---- reference lines ----------------------------------------------------------
+  const hLine = (value, color, dash, width) =>
+    svgEl('line', {
+      x1: margin.left,
+      x2: margin.left + plotWidth,
+      y1: y(value),
+      y2: y(value),
+      stroke: color,
+      'stroke-width': width,
+      'stroke-dasharray': dash,
+    });
+  if (target !== null) group.appendChild(hLine(target, targetColor, '6 4', 2));
+  if (cur !== null) group.appendChild(hLine(cur, nowColor, '6 3', 2.5));
+
+  // ---- breakeven step line -------------------------------------------------------
+  for (const vertices of runs) {
     group.appendChild(
       svgEl('path', {
-        d: 'M' + idxs.map((i) => `${centers[i]},${y(target[i])}`).join('L'),
+        d: 'M' + vertices.map(([px, v]) => `${px},${y(v)}`).join('L'),
         fill: 'none',
-        stroke: targetColor,
-        'stroke-width': 2,
-        'stroke-dasharray': '5 3',
+        stroke: lineColor,
+        'stroke-width': 2.5,
         'stroke-linejoin': 'round',
-        'stroke-linecap': 'round',
         'clip-path': `url(#${clipId})`,
       })
     );
   }
+  // A dot where each change happened; the latest one larger and ringed.
+  history.forEach((p, i) => {
+    if (typeof p.break_even !== 'number' || p.break_even < lo || p.break_even > hi) return;
+    const isLatest = i === history.length - 1;
+    group.appendChild(
+      svgEl('circle', {
+        cx: x(p.date),
+        cy: y(p.break_even),
+        r: isLatest ? 4.5 : 2.6,
+        fill: lineColor,
+        stroke: isLatest ? cssVar('--surface-1') : 'none',
+        'stroke-width': isLatest ? 2 : 0,
+      })
+    );
+  });
 
-  rows.forEach((r, i) => {
-    if (typeof target[i] !== 'number') return;
-    if (target[i] >= lo && target[i] <= hi) {
-      group.appendChild(svgEl('circle', { cx: centers[i], cy: y(target[i]), r: 2, fill: targetColor }));
-    }
-    const hit = svgEl('circle', { cx: centers[i], cy: clampY(target[i]), r: 7, fill: 'transparent' });
+  // ---- right-edge value labels ----------------------------------------------------
+  // Breakeven, Now and Target can sit within a few dollars of each other, so
+  // their labels are stacked apart (never overlapping) and keep their own
+  // colours.
+  const endLabels = [];
+  if (typeof lastPoint.break_even === 'number') {
+    endLabels.push({ value: lastPoint.break_even, cls: 'chart-endpoint-value be-value', text: priceLabel(lastPoint.break_even) });
+  }
+  if (cur !== null) endLabels.push({ value: cur, cls: 'be-now-label', text: priceLabel(cur) });
+  if (target !== null) endLabels.push({ value: target, cls: 'chart-endpoint-value be-target-label', text: priceLabel(target) });
+  const labelGap = 14;
+  const placed = endLabels
+    .map((l) => ({ ...l, at: y(Math.max(lo, Math.min(hi, l.value))) + 4 }))
+    .sort((a, b) => a.at - b.at);
+  for (let i = 1; i < placed.length; i++) {
+    placed[i].at = Math.max(placed[i].at, placed[i - 1].at + labelGap);
+  }
+  const overflow = placed.length ? placed[placed.length - 1].at - (margin.top + plotHeight + 4) : 0;
+  if (overflow > 0) placed.forEach((l) => (l.at -= overflow));
+  for (const l of placed) {
+    group.appendChild(
+      svgEl(
+        'text',
+        { class: l.cls, x: margin.left + plotWidth + 6, y: l.at, 'text-anchor': 'start' },
+        l.text
+      )
+    );
+  }
+
+  // ---- x axis ---------------------------------------------------------------------
+  timeAxis(group, [history[0].date, through], x, margin.top + plotHeight, plotWidth);
+
+  // ---- hover: one target per date, spanning its step ---------------------------------
+  // Several transactions on one date are one step; the tooltip lists each of
+  // them in order with its own before/after breakeven and cash flow.
+  history.forEach((p, i) => {
+    const x0 = x(p.date);
+    const hitWidth = Math.max(stepEnd[i] - x0, 8);
+    const hit = svgEl('rect', {
+      class: 'hit',
+      x: Math.min(x0, margin.left + plotWidth - hitWidth),
+      y: margin.top,
+      width: hitWidth,
+      height: plotHeight,
+      fill: 'transparent',
+      'aria-label': `${longDate(p.date)}: breakeven ${beLabel(p.break_even)}`,
+    });
+    const count = p.transactions.length;
     attachTip(
       hit,
-      `${r.type} · ${r.date}`,
+      `${longDate(p.date)} · ${count} transaction${count === 1 ? '' : 's'}`,
       [
-        { label: 'Profit Target after this fill', value: priceLabel(target[i]) },
-        { label: 'Break-even after this fill', value: priceLabel(r.running_break_even) },
+        { label: 'Breakeven before', value: beLabel(p.break_even_before) },
+        { label: 'Breakeven after', value: beLabel(p.break_even), color: lineColor },
+        {
+          label: 'Cash flow',
+          value: money(p.net_cash_flow, { cents: true }),
+          valueClass: p.net_cash_flow < 0 ? 'neg' : 'pos',
+        },
       ],
-      formula(runningProfitTargetFormulaLines(r, entry, priceLabel))
+      formula(breakevenDayTipLines(p, beValue))
     );
     group.appendChild(hit);
   });
 
-  if (lastTargetIdx >= 0) {
-    const tcx = centers[lastTargetIdx];
-    group.appendChild(
-      svgEl('circle', {
-        cx: tcx,
-        cy: targetCy,
-        r: 4,
-        fill: targetColor,
-        stroke: cssVar('--surface-1'),
-        'stroke-width': 2,
-      })
-    );
-    group.appendChild(
-      svgEl(
-        'text',
-        {
-          class: 'chart-endpoint-value',
-          x: Math.min(tcx + 8, margin.left + plotWidth + margin.right - 4),
-          y: targetLabelY,
-          'text-anchor': tcx + 8 > margin.left + plotWidth ? 'end' : 'start',
-        },
-        priceLabel(target[lastTargetIdx])
-      )
-    );
-  }
-
-  group.appendChild(
-    svgEl('line', {
-      class: 'axis-line',
-      x1: margin.left,
-      x2: margin.left + plotWidth,
-      y1: margin.top + plotHeight,
-      y2: margin.top + plotHeight,
-    })
-  );
-  const maxLabels = Math.max(2, Math.floor(plotWidth / 74));
-  const step = Math.max(1, Math.ceil(rows.length / maxLabels));
-  rows.forEach((r, i) => {
-    if (i % step !== 0 && i !== rows.length - 1) return;
-    group.appendChild(
-      svgEl(
-        'text',
-        {
-          class: 'tick-label',
-          x: centers[i],
-          y: margin.top + plotHeight + 16,
-          'text-anchor': 'middle',
-        },
-        dayLabel(r.date)
-      )
-    );
-  });
-
   svg.setAttribute(
     'aria-label',
-    `Break-even after each of ${rows.length} transactions, ending at ${priceLabel(lastVal)}` +
-      (lastTargetIdx >= 0 ? `, with a profit target line ending at ${priceLabel(target[lastTargetIdx])}` : '') +
-      (cur !== null
-        ? `, with the stock now at ${priceLabel(cur)} (${water === 'under' ? 'under water' : 'above water'}).`
-        : '.')
+    `Breakeven price over time, ${history.length} dates, now ${beLabel(latestBe)}` +
+      (cur !== null ? `, share price ${priceLabel(cur)}` : '') +
+      (target !== null ? `, profit target ${priceLabel(target)}` : '') +
+      '.'
   );
 
   if (legend) {
-    const swatchItem = (colorVar, label, value) => {
+    const swatchItem = (color, label, value, dashed) => {
       const item = el('span');
-      const swatch = el('i', { class: 'line' });
-      swatch.style.background = colorVar;
+      const swatch = el('i', { class: 'line' + (dashed ? ' dashed' : '') });
+      swatch.style.background = dashed ? 'none' : color;
+      swatch.style.borderColor = color;
       item.appendChild(swatch);
       item.appendChild(document.createTextNode(label));
-      item.appendChild(el('b', { class: 'legend-value' }, value));
+      if (value) item.appendChild(el('b', { class: 'legend-value' }, value));
       return item;
     };
-    legend.appendChild(swatchItem(lineColor, 'Break-even', priceLabel(lastVal)));
-    if (lastTargetIdx >= 0) {
-      legend.appendChild(swatchItem(targetColor, 'Profit Target', priceLabel(target[lastTargetIdx])));
+    const shadeItem = (color, opacity, label) => {
+      const item = el('span');
+      const swatch = el('i');
+      swatch.style.background = color;
+      swatch.style.opacity = String(opacity * 3);
+      item.appendChild(swatch);
+      item.appendChild(document.createTextNode(label));
+      return item;
+    };
+    legend.appendChild(swatchItem(lineColor, 'Breakeven', beLabel(latestBe), false));
+    if (cur !== null) legend.appendChild(swatchItem(nowColor, 'Share price now', priceLabel(cur), true));
+    if (target !== null) legend.appendChild(swatchItem(targetColor, 'Profit target today', priceLabel(target), true));
+    if (shadedSides.has('above')) {
+      legend.appendChild(shadeItem(nowColor, 0.16, 'Breakeven above today\u2019s price'));
     }
-    if (cur !== null) {
-      legend.appendChild(swatchItem(cssVar('--neg'), 'Now', priceLabel(cur)));
+    if (shadedSides.has('below')) {
+      legend.appendChild(shadeItem(cssVar('--good'), 0.1, 'Breakeven at or below today\u2019s price'));
     }
   }
+}
+
+/** Tooltip body for one date on the Breakeven chart: every transaction that
+ * day, in ledger order, with its own cash flow and breakeven before/after
+ * (all backend figures, see `_break_even_history`). */
+function breakevenDayTipLines(point, beValue) {
+  const lines = [];
+  point.transactions.forEach((t, i) => {
+    if (i) lines.push('');
+    // A day with one transaction: the readout above already shows its
+    // figures, so only say what it was.
+    if (point.transactions.length === 1) {
+      lines.push(`${t.type}: ${t.description}.`);
+      return;
+    }
+    lines.push(`${t.sequence}. ${t.type}: ${t.description}.`);
+    lines.push(`Cash flow: ${money(t.net_cash_flow, { cents: true })}`);
+    lines.push(`Breakeven before: ${beValue(t.break_even_before)}`);
+    lines.push(`Breakeven after: ${beValue(t.break_even_after)}`);
+  });
+  return lines;
+}
+
+/**
+ * Tooltip for a dividend (or a tax/fee on it) that was split between this
+ * wheel and shares held outside it, from the row's backend `dividend_split`.
+ * Display only: every figure is the backend's.
+ */
+function dividendSplitTip(split) {
+  const shares = (n) => n.toLocaleString('en-US', { maximumFractionDigits: 3 });
+  return [
+    'Wheel\u2019s part = Paid × Wheel\u2019s shares ÷ Shares paid on',
+    `= ${money(split.paid, { cents: true })} × ${shares(split.wheel_shares)} ÷ ${shares(split.paid_shares)}`,
+    `= ${money(split.wheel_part, { cents: true })}`,
+    '',
+    `Ex-dividend date: ${dayLabel(split.ex_date)}`,
+    `Paid per share: $${split.per_share}`,
+    '· Shares paid on = Paid ÷ Paid per share (Yahoo\u2019s figure, rounded).',
+    '· The rest was paid on shares you held outside this wheel.',
+  ].join('\n');
+}
+
+/**
+ * One line saying how current a wheel's open-option prices are, from the
+ * backend's open_option_marks_as_of / _legs_unpriced / _legs_stale: an
+ * estimate (no price at all) or a stale price is always named, never shown
+ * as if it were a current mark.
+ */
+function openOptionPriceNote(entry) {
+  const unpriced = entry.open_option_legs_unpriced || 0;
+  const stale = entry.open_option_legs_stale || 0;
+  const asOf = entry.open_option_marks_as_of ? dayLabel(entry.open_option_marks_as_of) : null;
+  const parts = [];
+  if (asOf) parts.push(`option prices as of ${asOf}`);
+  if (stale) parts.push(`${stale} older than the last close`);
+  if (unpriced) parts.push(`${unpriced} with no price, counted at full premium (est.)`);
+  return parts.length ? parts.join('; ') : 'no open option prices';
+}
+
+/** The figures above the Breakeven chart: where breakeven and the share
+ * price stand today, the gap per share and for the whole position, and the
+ * distance to the Profit Target. Every number is a backend field. */
+function renderBreakevenSummary(host, entry, priceLabel) {
+  const per = (v) => (typeof v === 'number' ? priceLabel(Math.abs(v)) + ' per share' : '—');
+  const shares = entry.break_even_shares;
+  const sharesText = typeof shares === 'number' ? `${shares.toLocaleString('en-US')} shares` : 'shares held';
+  const hasPrice = typeof entry.current_price === 'number';
+  const beGap = entry.break_even_gap_per_share;
+  const hasGap = typeof beGap === 'number';
+  const below = hasGap && beGap > 0;
+
+  host.appendChild(
+    tradeLogCell('Cash-flow breakeven now', per(entry.break_even_price), {
+      foot: 'The blue line\u2019s last step',
+      help: formula([
+        'Cash-flow breakeven = the share price at which selling every share',
+        '  leaves this whole wheel at $0 if every open option expires worthless,',
+        '  counting all premium, share cost, sales and dividends so far.',
+        'The blue line uses this one definition at every date.',
+      ]),
+    })
+  );
+  host.appendChild(
+    tradeLogCell('Wheel breakeven now', per(entry.wheel_breakeven_price), {
+      foot: 'Not plotted',
+      help:
+        typeof entry.wheel_breakeven_price === 'number'
+          ? formula([
+              'Share price where the whole wheel nets to $0.',
+              'At or above it, the wheel is profitable.',
+            ])
+          : undefined,
+    })
+  );
+  host.appendChild(
+    tradeLogCell('Share price now', hasPrice ? priceLabel(entry.current_price) : '—', {
+      foot: hasPrice ? 'The red dashed line' : 'No current price',
+    })
+  );
+  host.appendChild(
+    tradeLogCell(!hasGap ? 'Gap to breakeven' : below ? 'Below breakeven by' : 'Above breakeven by', per(beGap), {
+      tone: typeof beGap === 'number' ? (below ? 'neg' : 'pos') : undefined,
+      help:
+        typeof beGap === 'number'
+          ? formula([
+              'Gap per share = Breakeven - Share price now',
+              `= ${priceLabel(entry.break_even_price)} - ${priceLabel(entry.current_price)}`,
+              `= ${priceLabel(beGap)}`,
+            ])
+          : undefined,
+    })
+  );
+  host.appendChild(
+    tradeLogCell(!hasGap || below ? 'Total to break even' : 'Total above breakeven', money(
+      typeof entry.dollars_to_break_even === 'number' ? Math.abs(entry.dollars_to_break_even) : null
+    ), {
+      foot: `Whole position, ${sharesText}`,
+      tone: typeof beGap === 'number' ? (below ? 'neg' : 'pos') : undefined,
+      help:
+        typeof entry.dollars_to_break_even === 'number'
+          ? formula([
+              'Total = (Breakeven - Share price now) × shares',
+              '  Uses breakeven before rounding to the cent.',
+              `= (${priceLabel(entry.break_even_price)} - ${priceLabel(entry.current_price)}) × ${sharesText}`,
+              `= ${money(entry.dollars_to_break_even, { cents: true })}`,
+            ])
+          : undefined,
+    })
+  );
+  const ptGap = entry.profit_target_gap_per_share;
+  const reached = typeof ptGap === 'number' && ptGap <= 0;
+  host.appendChild(
+    tradeLogCell(reached ? 'Past profit target by' : 'To profit target', per(ptGap), {
+      foot:
+        typeof entry.dollars_to_profit_target === 'number'
+          ? [
+              `${money(Math.abs(entry.dollars_to_profit_target))} for the whole position`,
+              `Target ${priceLabel(entry.profit_target)} (purple line)`,
+              `Minimum exit ${priceLabel(entry.minimum_exit)}`,
+            ]
+          : typeof entry.profit_target === 'number'
+          ? `Target ${priceLabel(entry.profit_target)} (purple line)`
+          : 'No profit target',
+      tone: reached ? 'pos' : undefined,
+      help:
+        typeof ptGap === 'number'
+          ? formula([
+              'To target per share = Profit target - Share price now',
+              `= ${priceLabel(entry.profit_target)} - ${priceLabel(entry.current_price)}`,
+              `= ${priceLabel(ptGap)}`,
+              '',
+              'Whole position = To target per share × shares',
+              `= ${priceLabel(ptGap)} × ${sharesText}`,
+              `= ${money(entry.dollars_to_profit_target, { cents: true })}`,
+            ])
+          : undefined,
+    })
+  );
 }
 
 /* ------------------------------------------------ chart: wheel timeline (trade log) */
@@ -12347,7 +12859,7 @@ function renderTradeLogSummary(entry) {
     tradeLogCell('Date range', [entry.start_date, `→ ${entry.end_date || 'current'}`], {
       foot: `${entry.days_active.toLocaleString('en-US')} day${entry.days_active === 1 ? '' : 's'}`,
       help: formula([
-        "First trade → last trade, or 'current' while open, in calendar days.",
+        "First trade → last trade, or 'current' while open. Both the first and last day count.",
       ]),
     })
   );
@@ -12366,7 +12878,7 @@ function renderTradeLogSummary(entry) {
     })
   );
   host.appendChild(
-    tradeLogCell('Break-even price', perShare(entry.break_even_price), {
+    tradeLogCell('Cash-flow breakeven', perShare(entry.break_even_price), {
       foot:
         entry.current_price === null || entry.break_even_price === null
           ? null
@@ -12374,11 +12886,33 @@ function renderTradeLogSummary(entry) {
               Math.abs(entry.break_even_price - entry.current_price)
             )} ${entry.current_price >= entry.break_even_price ? 'above' : 'to go'}`,
       help: formula([
-        'Price where the whole campaign nets to $0:',
-        '  raw cost of shares held, less everything else banked or paid',
-        '  (premium, fees, dividends, open options valued at expiry).',
+        'Share price where the whole wheel nets to $0 if every open option',
+        '  expires worthless: cost of shares held, less every premium,',
+        '  fee, share sale and dividend so far.',
         'Dash: no shares held.',
       ]),
+    })
+  );
+  host.appendChild(
+    tradeLogCell('Wheel breakeven', perShare(entry.wheel_breakeven_price), {
+      foot:
+        entry.current_price == null || entry.wheel_breakeven_price == null
+          ? null
+          : `now ${perShare(entry.current_price)}, ${perShare(
+              Math.abs(entry.wheel_breakeven_price - entry.current_price)
+            )} ${entry.current_price >= entry.wheel_breakeven_price ? 'above' : 'to go'}${
+              entry.open_option_pl_marked === false ? ' (est.)' : ''
+            }`,
+      help:
+        entry.wheel_breakeven_price == null
+          ? null
+          : formula([
+              'Share price where the whole wheel nets to $0.',
+              'At or above it, the wheel is profitable.',
+              ...(entry.open_option_pl_marked === false
+                ? ['Estimate: an open option has no price, so it counts at its whole premium.']
+                : []),
+            ]),
     })
   );
   // Mirrors the Wheel price targets table exactly: CC TO EXIT and Profit
@@ -12387,19 +12921,19 @@ function renderTradeLogSummary(entry) {
   // -- so the numbers here always match the table, never a separately-derived
   // figure.
   if (entry.wheel_phase === 'cc') {
-    const metTone =
-      entry.profit_target != null && entry.current_price != null
-        ? toneOf(entry.current_price - entry.profit_target)
-        : undefined;
     host.appendChild(
       tradeLogCell('Profit Target', perShare(entry.profit_target), {
-        tone: metTone,
+        tone: profitTargetTone(entry) || undefined,
         foot:
           entry.current_price === null || entry.profit_target === null
             ? null
-            : `now ${perShare(entry.current_price)}, ${perShare(
-                Math.abs(entry.profit_target - entry.current_price)
-              )} ${entry.current_price >= entry.profit_target ? 'at/above' : 'to go'}`,
+            : [
+                `now ${perShare(entry.current_price)}, ${perShare(
+                  Math.abs(entry.profit_target - entry.current_price)
+                )} ${entry.current_price >= entry.profit_target ? 'past' : 'to go'}`,
+                profitTargetStateText(entry) || `minimum exit ${perShare(entry.minimum_exit)}`,
+                ...(entry.profit_target_next_step ? [entry.profit_target_next_step] : []),
+              ],
         help: formula([entry.profit_target_explanation || 'Not enough data yet (no shares and no price).']),
       })
     );
@@ -12451,7 +12985,7 @@ function renderTradeLogSummary(entry) {
                 `${Math.round(entry.shares_untracked).toLocaleString('en-US')} bought before your loaded history = ${Math.round(totalShares).toLocaleString('en-US')}.`,
                 entry.untracked_cost_per_share != null
                   ? `Those ${Math.round(entry.shares_untracked).toLocaleString('en-US')} use your broker's average cost of ${perShare(entry.untracked_cost_per_share)}.`
-                  : 'Cost basis and break-even count only the shares with a known cost.',
+                  : 'Cost basis and breakeven count only the shares with a known cost.',
               ]
             : [
                 'Shares still held from assignment(s),',
@@ -12468,10 +13002,12 @@ function renderTradeLogSummary(entry) {
     })
   );
   host.appendChild(
-    tradeLogCell('Gross premium received', cents(entry.gross_premium_received), {
+    tradeLogCell('Premium sold (after fees)', cents(entry.gross_premium_received), {
+      foot: entry.premium_sold_before_fees == null ? null : `${cents(entry.premium_sold_before_fees)} before fees`,
       help: formula([
-        'Sum of credits on every sell-to-open (STO).',
-        'Not net of buy-backs.',
+        'Cash credited on every sell-to-open (STO), after its own commission and fees.',
+        `Before those fees: ${cents(entry.premium_sold_before_fees)}.`,
+        'Spreads included; not net of buy-backs.',
       ]),
     })
   );
@@ -12482,7 +13018,11 @@ function renderTradeLogSummary(entry) {
   );
   host.appendChild(
     tradeLogCell('Total fees & commissions', cents(entry.total_fees_commissions), {
-      help: formula(['Sum of fees + commissions over every row in the table below.']),
+      help: formula([
+        'Every commission and fee this wheel paid: option trades, share buys and share sales.',
+        'The Fees cells below can differ by a cent: one broker order split over several rows',
+        '  shows each row\u2019s share of the fee rounded to the cent.',
+      ]),
     })
   );
   host.appendChild(
@@ -12530,7 +13070,10 @@ function renderTradeLogSummary(entry) {
       foot:
         entry.mark_to_market_pl === null
           ? 'no share price available'
-          : mtmTerms.map(([v, label]) => `${asMoney(v)} ${label}`).join(' · '),
+          : [
+              mtmTerms.map(([v, label]) => `${asMoney(v)} ${label}`).join(' · '),
+              ...(entry.open_contracts ? [openOptionPriceNote(entry)] : []),
+            ],
       help:
         entry.mark_to_market_pl === null
           ? null
@@ -12708,8 +13251,8 @@ function renderTradeLogTable(entry) {
     'Fees',
     'Net cash flow',
     'Cumulative cash flow',
-    'Profit Target',
-    'Break-even',
+    'Minimum exit',
+    'Breakeven',
   ];
   const HEAD_HELP = {
     Type: formula([
@@ -12752,18 +13295,17 @@ function renderTradeLogTable(entry) {
       'Running sum of Net cash flow down the rows.',
       'A cash ledger, not a P&L figure.',
     ]),
-    'Profit Target': formula([
-      'Higher of running Cost basis and Break-even, plus X%, rounded up to $0.50.',
-      'A floor for exiting at a real profit, not just breaking even.',
+    'Minimum exit': formula([
+      'Highest of cost basis, breakeven and wheel breakeven after this row, plus 2%, rounded up to $0.50.',
+      'Profit Target can be higher: it also counts past resistance, which only applies today.',
       'Dash while under one share is held.',
-      'Last share-holding row uses the current Profit Target exactly.',
       'Hover a cell for that row\'s math.',
     ]),
-    'Break-even': formula([
-      'Break-even = -Cumulative cash flow ÷ Shares held',
+    'Breakeven': formula([
+      'Breakeven = -Cumulative cash flow ÷ Shares held',
       'Falls as premium and dividends come in.',
       'Dash while under one share is held, or once banked cash covers the shares.',
-      'Last share-holding row = current Break-even price.',
+      'Last share-holding row = current Breakeven price.',
     ]),
   };
   const table = el('table');
@@ -12783,7 +13325,7 @@ function renderTradeLogTable(entry) {
 
   const cents = (value) => (value === null || value === undefined ? '—' : money(value, { cents: true }));
   const bare = (value) => (value === null || value === undefined ? '—' : '$' + value);
-  // Per-share price, formatted like the summary's Break-even price so the two
+  // Per-share price, formatted like the summary's Breakeven price so the two
   // can be read against each other.
   const perShare = (value) =>
     value === null || value === undefined ? '—' : '$' + value.toFixed(2);
@@ -12802,10 +13344,10 @@ function renderTradeLogTable(entry) {
     return prefix + row.price;
   };
 
-  // Which row the backend pinned to the wheel's current official Profit
-  // Target (see wheel/api.py: the last share-holding row, when shares are
-  // still held) -- that row's Profit Target cell uses a different formula
-  // than the rest of the column, so its tooltip needs to say so explicitly.
+  // Which row the backend pinned to the wheel's current official
+  // minimum exit (see wheel/api.py: the last share-holding row, when shares
+  // are still held) -- that row's figures come from the summary's exact
+  // inputs, so its tooltip is the summary's own.
   let pinnedRowIdx = -1;
   if (entry.shares_held > 1e-9) {
     for (let i = entry.transactions.length - 1; i >= 0; i--) {
@@ -12847,7 +13389,7 @@ function renderTradeLogTable(entry) {
     ];
     cells.forEach((value, index) => {
       const td = el('td', { class: index === 0 ? 'left' : 'num' }, value);
-      if (index === 0 && (row.type === 'Buy Shares' || row.type === 'Sell Shares' || row.type === 'Dividend')) {
+      if (index === 0 && ['Buy Shares', 'Sell Shares', 'Dividend', 'Dividend tax/fee'].includes(row.type)) {
         td.classList.add('shares-type'); // stock fills and dividends read blue, apart from the option rows
       }
       if (index === 4 && typeof row.signed_quantity === 'number' && row.signed_quantity !== 0) {
@@ -12870,6 +13412,7 @@ function renderTradeLogTable(entry) {
       }
       if (index === 10 && typeof row.net_cash_flow === 'number') {
         td.classList.add(row.net_cash_flow >= 0 ? 'pos' : 'neg');
+        if (row.dividend_split) td.title = dividendSplitTip(row.dividend_split);
       }
       if (index === 11 && typeof row.running_cash_flow === 'number') {
         td.classList.add(row.running_cash_flow >= 0 ? 'pos' : 'neg');
@@ -12877,24 +13420,20 @@ function renderTradeLogTable(entry) {
       tr.appendChild(td);
     });
 
-    // Profit Target: the highest of this row's cost basis, breakeven and
-    // wheel breakeven, cushioned (runningProfitTargetFormulaLines) -- except the pinned row (see pinnedRowIdx
-    // above), which is snapped to the wheel's current official Profit Target
-    // (the exact cost basis / position breakeven / wheel breakeven figures,
-    // not this column's running approximation of them) and says so.
-    const isPinned = rowIndex === pinnedRowIdx;
-    const targetCell = el('td', { class: 'num' }, perShare(row.running_profit_target));
-    if (isPinned && entry.profit_target_explanation) {
+    // Minimum exit after this row; the pinned row is today's own figure.
+    const targetCell = el('td', { class: 'num' }, perShare(row.running_minimum_exit));
+    if (rowIndex === pinnedRowIdx && entry.profit_target_explanation) {
       setFormula(
         targetCell,
         formula([
-          "Pinned to the wheel's current Profit Target (exact, not the running estimate):",
+          `Minimum exit today: ${perShare(entry.minimum_exit)}`,
+          'Same math as Profit Target below, without resistance.',
           '',
           entry.profit_target_explanation,
         ])
       );
-    } else if (typeof row.running_profit_target === 'number') {
-      setFormula(targetCell, formula(runningProfitTargetFormulaLines(row, entry, perShare)));
+    } else if (typeof row.running_minimum_exit === 'number') {
+      setFormula(targetCell, formula(minimumExitFormulaLines(row, entry, perShare)));
     }
     if (targetCell.title) targetCell.style.cursor = 'help';
     tr.insertBefore(targetCell, tr.lastElementChild);
@@ -13073,12 +13612,12 @@ function render({ dashboardTabOnly = false } = {}) {
   renderWheelTargets();
   renderHedgeBanner();
   renderDashboardInsights();
-  renderNetWorth(net_worth, benchmark, wheel_return, wheel_state);
+  renderNetWorth(net_worth, benchmark, wheel_return, wheel_state, data.account_return);
 
   drawOpenWheelPl(data.open_wheel_pl);
   drawCapital(capital_series, net_worth);
   drawWheelState(wheel_state, net_worth);
-  drawPnl(appendMarkToMarketPoint(pnl_series, meta, portfolio));
+  drawPnl(data.pnl_history);
 
   renderCashFlowTiles(cash_flow.trailing, cash_flow.months, pnl_series);
   drawCashFlow(cash_flow.months, cash_flow.trailing, pnl_series);
@@ -13088,7 +13627,7 @@ function render({ dashboardTabOnly = false } = {}) {
 
   const tickerNetPlFormula = (row) =>
     formula([
-      'Net realized P/L = Premium collected (net) + Stock realized P/L',
+      'Net realized P/L = Option P/L (realized) + Stock realized P/L',
       '',
       `= ${money(row.option_realized_pl, { cents: true })} + ${money(row.stock_realized_pl, { cents: true })}`,
       `= ${money(row.net_realized_pl, { cents: true })}`,
@@ -13114,8 +13653,8 @@ function render({ dashboardTabOnly = false } = {}) {
     onRowClick: openTradeLogForTicker,
     tipRows: (row) => [
       { label: 'Net realized P/L', value: money(row.net_realized_pl, { cents: true }) },
-      { label: 'Premium collected (net)', value: money(row.option_realized_pl, { cents: true }) },
-      { label: 'Premium collected (gross)', value: money(row.premium_received) },
+      { label: 'Option P/L (realized)', value: money(row.option_realized_pl, { cents: true }) },
+      { label: 'Premium sold', value: money(row.premium_received) },
       { label: 'Paid to close', value: money(row.premium_paid) },
       { label: 'Stock P/L', value: money(row.stock_realized_pl) },
       { label: 'Cycles', value: `${row.cycles} (${row.active} active)` },
@@ -13129,12 +13668,12 @@ function render({ dashboardTabOnly = false } = {}) {
       row.cycles,
       money(row.premium_received),
       money(row.premium_paid),
-      { text: money(row.option_realized_pl, { cents: true }), title: wheelOptionPlFormula(row, 'Premium collected (net)') },
+      { text: money(row.option_realized_pl, { cents: true }), title: wheelOptionPlFormula(row, 'Option P/L (realized)') },
       row.profit_per_day === null
         ? {
             text: '—',
             title: formula([
-              'PPD = Wheel option P/L ÷ Days',
+              'PPD = Wheel option P/L ÷ Wheel open days',
               '',
               'N/A; buy-and-hold, no puts or calls sold.',
             ]),
@@ -13142,9 +13681,9 @@ function render({ dashboardTabOnly = false } = {}) {
         : {
             text: money(row.profit_per_day, { cents: true }) + '/day',
             title: formula([
-              'PPD = (Premium collected - Closeout cost) ÷ Days',
+              'PPD = Wheel cycles\' option P/L (realized) ÷ Wheel open days',
               '',
-              `= ${money(row.option_realized_pl, { cents: true })} ÷ ${row.days_span}`,
+              `= ${money(row.wheel_option_realized_pl ?? row.option_realized_pl, { cents: true })} ÷ ${row.open_days}`,
               `= ${money(row.profit_per_day, { cents: true })}/day`,
             ]),
           },
@@ -13158,49 +13697,49 @@ function render({ dashboardTabOnly = false } = {}) {
   const tickerRocFormula = (row) =>
     row.annualized_wheel_roc_pct === null
       ? formula([
-          'Annualized Wheel ROC = (Wheel option P/L ÷ Avg capital) × (365 ÷ Days)',
+          'Annualized Wheel ROC = (Wheel option P/L ÷ Avg capital) × (365 ÷ Wheel open days)',
           '',
           'N/A; buy-and-hold (no puts or calls sold) or no wheel capital committed.',
         ])
       : formula([
-          'Annualized Wheel ROC = (Wheel option P/L ÷ Avg capital) × (365 ÷ Days)',
+          'Annualized Wheel ROC = (Wheel option P/L ÷ Avg capital) × (365 ÷ Wheel open days)',
           '  Wheel option P/L = CSP + covered-call + hedge P/L; excludes stock P/L.',
-          `= (${money(row.option_realized_pl, { cents: true })} ÷ ${money(row.avg_capital)}) × (365 ÷ ${row.days_span})`,
-          `= ${pct(row.roi_on_avg_wheel_pct, 2)} × ${(365 / row.days_span).toFixed(2)}`,
+          `= (${money(row.option_realized_pl, { cents: true })} ÷ ${money(row.avg_capital)}) × (365 ÷ ${row.open_days})`,
+          `= ${pct(row.roi_on_avg_wheel_pct, 2)} × ${(365 / row.open_days).toFixed(2)}`,
           `= ${pct(row.annualized_wheel_roc_pct)}`,
         ]);
 
   const tickerNetOptionYieldFormula = (row) =>
     row.annualized_net_option_yield_pct === null
       ? formula([
-          'Annualized Net Option Yield = (Option P/L ÷ Total initial collateral) × (365 ÷ Days)',
+          'Annualized Net Option Yield = (Option P/L ÷ Total initial collateral) × (365 ÷ Wheel open days)',
           '',
           'N/A; buy-and-hold (no puts or calls sold) or no initial collateral.',
         ])
       : formula([
           'Annualized Net Option Yield =',
-          '  (Option P/L ÷ Total initial collateral) × (365 ÷ Days)',
+          '  (Option P/L ÷ Total initial collateral) × (365 ÷ Wheel open days)',
           '  Denominator = sum of each cycle\'s day-one collateral.',
-          `= (${money(row.option_realized_pl, { cents: true })} ÷ ${money(row.total_initial_collateral)}) × (365 ÷ ${row.days_span})`,
-          `= ${pct(row.net_option_yield_pct, 2)} × ${(365 / row.days_span).toFixed(2)}`,
+          `= (${money(row.option_realized_pl, { cents: true })} ÷ ${money(row.total_initial_collateral)}) × (365 ÷ ${row.open_days})`,
+          `= ${pct(row.net_option_yield_pct, 2)} × ${(365 / row.open_days).toFixed(2)}`,
           `= ${pct(row.annualized_net_option_yield_pct)}`,
         ]);
 
   const tickerTotalPositionRoiFormula = (row) =>
     row.annualized_total_position_roi_pct === null
       ? formula([
-          'Annualized Total Position ROI = (Option P/L + Stock P/L + Dividends)',
-          '  ÷ Total initial collateral × (365 ÷ Days)',
+          'Annualized Total Position ROI = (Option P/L + Open options + Stock P/L + Dividends)',
+          '  ÷ Total initial collateral × (365 ÷ Wheel open days)',
           '',
           'N/A, no initial collateral committed.',
         ])
       : formula([
           'Annualized Total Position ROI =',
-          '  (Option P/L + Stock realized P/L + Stock unrealized P/L + Dividends)',
-          '  ÷ Total initial collateral × (365 ÷ Days)',
-          '  Excludes open long-option (hedge) P/L.',
-          `= (${money(row.option_realized_pl, { cents: true })} + ${money(row.stock_realized_pl, { cents: true })} + ${money(row.stock_unrealized_pl, { cents: true })} + ${money(row.dividends_received, { cents: true })}) ÷ ${money(row.total_initial_collateral)} × (365 ÷ ${row.days_span})`,
-          `= ${pct(row.total_position_roi_pct, 2)} × ${(365 / row.days_span).toFixed(2)}`,
+          '  (Option P/L realized + Open options + Stock realized P/L + Stock unrealized P/L + Dividends)',
+          '  ÷ Total initial collateral × (365 ÷ Wheel open days)',
+          "  Counts open options at today's price, hedges included.",
+          `= (${money(row.option_realized_pl, { cents: true })} + ${money(row.option_open_pl, { cents: true })} + ${money(row.stock_realized_pl, { cents: true })} + ${money(row.stock_unrealized_pl, { cents: true })} + ${money(row.dividends_received, { cents: true })}) ÷ ${money(row.total_initial_collateral)} × (365 ÷ ${row.open_days})`,
+          `= ${pct(row.total_position_roi_pct, 2)} × ${(365 / row.open_days).toFixed(2)}`,
           `= ${pct(row.annualized_total_position_roi_pct)}`,
         ]);
 

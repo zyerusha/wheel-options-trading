@@ -9,7 +9,7 @@ Two forward-looking calculations, each with exactly **one implementation** and o
 | Runs in | `_trade_log_entry` (per wheel) | `Dashboard._build_csp_to_enter` (once per price refresh) |
 | Payload | wheel fields `cc_to_exit`, `_status`, `_label`, `_card`, `_detail` (`_cc_exit_fields`, `CC_EXIT_FIELDS`) | top-level `csp_to_enter: {TICKER: ...}` (`_csp_to_enter_payload`) |
 | Frontend | `ccToExitCell` | `cspToEnterFor` / `cspToEnterCell` |
-| Price zones | resistance, **context only** (`resistance_context`) | support, **drives** candidate filtering and ranking (`analyze_support`) |
+| Price zones | resistance, **drives the strike** when a zone is above the price (`ccexit.zones_ahead`, middle of the nearest zone), otherwise context only (`resistance_context`) | support, **drives** candidate filtering and ranking (`analyze_support`) |
 | Fee | account's own average per call (`Dashboard._cc_exit_fee_model`) | fixed $0.65 (`ccexit.OPTION_FEE_PER_CONTRACT`) |
 | Tests | `tests/test_ccexit.py`, `test_resistance.py` | `tests/test_cspentry.py` |
 
@@ -19,9 +19,14 @@ Both pick expirations through `optionsmath.pick_expiration` (target 35 DTE insid
 
 1. Covered shares = 100 x open short calls; uncovered = held - covered (FIFO: calls cover the oldest shares; pre-history counts as oldest).
 2. Lot cost of the shares the next call covers; minimum exit = cost x 1.02 (`CC_EXIT_MIN_GAIN_PCT`), rounded up to $0.50.
-3. Reject strikes below the minimum and strikes whose lot-level P&L if assigned <= 0:
+   - Underwater (stock below the covered lot's breakeven = cost minus the premium that lot already earned per share): the floor is that breakeven rounded up to $0.50, with no 2% cushion. The goal is only to get out even. The card says "Breakeven strike" instead of "Minimum exit strike".
+3. Reject strikes below the floor (minimum exit, or breakeven when underwater) and strikes whose lot-level P&L if assigned <= 0:
    `(strike - raw cost) x shares + lot_option_credit + (mid x 100 - fee) x contracts - strike x shares x sale fee rate`.
-4. Pick delta closest to 0.30 (lower strike on ties). None -> NO QUALIFYING CC with the failing checks. Never fall back to the stock price.
+4. Pick the strike:
+   - Underwater: the lowest qualifying strike at or above the breakeven floor. Resistance is not used.
+   - Resistance rule (above breakeven only): if a meaningful zone (score >= 40, not yet cleared at top + 2%) sits above the price, the qualifying strike closest to the zone's middle, when one falls inside the zone. No reach limit.
+   - Otherwise (no zone, or no qualifying strike inside it): delta closest to 0.30, lower strike on ties. The card says which rule applied and why.
+   None -> NO QUALIFYING CC with the failing checks. Never fall back to the stock price.
 
 Sale fee rate = fees/proceeds of the account's latest stock sale; `SALE_FEE_RATE_FALLBACK` if none.
 

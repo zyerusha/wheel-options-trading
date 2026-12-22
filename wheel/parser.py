@@ -80,6 +80,12 @@ _ACTION_PATTERNS: Sequence[tuple[str, str]] = (
     (r"\bEXPIRED\b", EXPIRED),
     (r"\bEXERCISED\b", ASSIGNED),
     (r"YOU\s+BOUGHT", BUY_STOCK),
+    # A dividend reinvestment is two events the broker books as two rows: the
+    # dividend itself ("DIVIDEND RECEIVED", cash in) and this purchase of
+    # shares with that cash. As a share purchase it becomes a lot at its own
+    # cost; booked as a negative dividend it used to cancel the dividend's
+    # income and leave the bought shares untracked.
+    (r"\bREINVESTMENT\b", BUY_STOCK),
     (r"YOU\s+SOLD", SELL_STOCK),
 )
 

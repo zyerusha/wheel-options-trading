@@ -28,7 +28,10 @@ from wheel import cspentry
 from wheel import cashflow as cf
 from wheel import expiration as expiration_mod
 from wheel import marketdata
+from wheel import pnlhistory
 from wheel import pricezones
+from wheel import supportrisk
+from wheel import profittarget
 from wheel import workflow as workflow_mod
 from wheel.engine import (
     CLOSED,
@@ -50,20 +53,29 @@ from wheel.optionsmath import black_scholes_greeks, intrinsic_value_per_share
 from wheel.metrics import (
     capital_timeline,
     cycle_metrics,
+    DividendAllocation,
+    SPLIT_BY_EX_DATE,
+    dividend_allocations_by_cycle,
     dividends_by_cycle,
     leg_rows,
     lot_option_credit,
     net_adjusted_cost_basis,
+    OPTION_BOOK_NAMES,
+    option_books,
     periodic_pl_series,
+    PortfolioMetrics,
     portfolio_capital_series,
     portfolio_metrics,
     realized_pl_series,
     roll_chains,
     ticker_summary,
+    day_intervals_from_iso,
     weekly_ppd_series,
     wheel_cash_flow_events,
+    wheel_open_intervals,
     wheel_state_breakdown,
     wheel_terminal_value,
+    WHEEL_BOOK,
 )
 from wheel.parser import (
     ASSIGNED,
@@ -661,15 +673,13 @@ class Filters:
 # Serialization helpers
 # --------------------------------------------------------------------------
 
-# Wheel target economics: how far above the cost/break-even floor the
-# profitable-exit cushion sits. See _profit_target below. CC TO EXIT
-# (wheel/ccexit.py) and CSP TO ENTER (wheel/cspentry.py) are separate
-# concepts with their own rules, never blended into it.
-PROFIT_TARGET_CUSHION_PCT = 2.0
-
-
 def _money(value: float | None) -> float | None:
     return round(value, 2) if value is not None else None
+
+
+def _money_books(books: dict[str, dict[str, float]]) -> dict[str, dict[str, float | None]]:
+    """``metrics.option_books`` rounded to the cent, field by field."""
+    return {name: {key: _money(value) for key, value in fields.items()} for name, fields in books.items()}
 
 
 def _iso(value: date | None) -> str | None:
@@ -738,70 +748,6 @@ def _roll_chain_membership(cycle: Cycle) -> tuple[dict[str, tuple[str, str]], li
     return chain_of, open_chain_credits
 
 
-_round_up_half = ccexit.round_up_to_half_dollar
-
-
-def _profit_target_fundamentals(
-    cost_basis: float | None,
-    position_breakeven: float | None,
-    wheel_breakeven: float | None,
-) -> list[tuple[str, float]]:
-    """The non-``None`` cost/breakeven inputs to the profit-target floor,
-    labeled -- shared by `_profit_target_floor` and its explanation so the two
-    can never disagree about which candidates actually fed it. Labels match
-    this row's own Cost Basis / Breakeven / Wheel Breakeven columns verbatim
-    (standard trader vocabulary, not a paraphrase) so a tooltip reader can
-    match these numbers to the row without translating terms."""
-    candidates = [
-        ("cost basis", cost_basis),
-        ("breakeven", position_breakeven),
-        ("wheel breakeven", wheel_breakeven),
-    ]
-    return [(label, value) for label, value in candidates if value is not None]
-
-
-def _profit_target_floor(
-    cost_basis: float | None,
-    position_breakeven: float | None,
-    wheel_breakeven: float | None,
-) -> float | None:
-    """The raw (uncushioned) floor Profit Target is built from: the highest
-    of whichever of cost basis / position breakeven / wheel breakeven are
-    known. Deliberately excludes current price, so Profit Target stays a
-    fixed line the price can close in on."""
-    fundamentals = _profit_target_fundamentals(cost_basis, position_breakeven, wheel_breakeven)
-    return max(value for _, value in fundamentals) if fundamentals else None
-
-
-def _profit_target(floor: float, cushion_pct: float = PROFIT_TARGET_CUSHION_PCT) -> float:
-    """A profitable-exit target: a floor (see `_profit_target_floor`), marked
-    up by a cushion so it reads as "worthwhile", not merely "breakeven-safe",
-    then rounded up to the next $0.50."""
-    return _money(_round_up_half(floor * (1 + cushion_pct / 100)))
-
-
-def _profit_target_explanation(
-    floor: float,
-    target: float,
-    cost_basis: float | None = None,
-    position_breakeven: float | None = None,
-    wheel_breakeven: float | None = None,
-) -> str:
-    """A formula line, the substitution, the result, then a one-line caveat. Equation-first,
-    standard trader vocabulary (cost basis / breakeven / wheel breakeven,
-    matching their own columns) per feedback_concise_tooltips -- this is a
-    hover tooltip for an experienced options trader, not a beginner
-    explainer, so it leads with the math rather than paraphrasing it."""
-    fundamentals = _profit_target_fundamentals(cost_basis, position_breakeven, wheel_breakeven)
-    labels = ", ".join(label for label, _ in fundamentals)
-    values = ", ".join(f"${value:.2f}" for _, value in fundamentals)
-    multiplier = 1 + PROFIT_TARGET_CUSHION_PCT / 100
-    return (
-        f"Profit Target = max({labels}) × {multiplier:.2f}, rounded up to $0.50\n"
-        f"Floor = max({values}) = ${floor:.2f}\n"
-        f"= ${floor:.2f} × {multiplier:.2f} = ${target:.2f}\n\n"
-        f"Fixed; doesn't move with the share price."
-    )
 
 
 def _capital_point(point) -> dict[str, Any]:
@@ -848,8 +794,7 @@ def _cached_cycle_metrics(
 ) -> Any:
     """cycle_metrics(), memoized by ``cache`` when the caller supplies one.
 
-    The cycle list, the trade log, and the hedge banner each call this for
-    the same cycle within one dashboard build, always with the same
+    The trade log and the hedge banner each call this for the same cycle within one dashboard build, always with the same
     (cycle, through, current_price, dividends) -- without this, that's the
     same cycle_metrics()/roll_chains() work redone 2-3 times per cycle for
     an identical result. ``cache=None`` (tests, one-off callers) just calls
@@ -962,9 +907,14 @@ def _cycle_payload(
     *,
     current_price: float | None = None,
     dividends: float = 0.0,
-    metrics_cache: dict[tuple[str, date, float | None, float], Any] | None = None,
+    option_mark_prices: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    metrics = _cached_cycle_metrics(metrics_cache, cycle, through, current_price=current_price, dividends=dividends)
+    # Never read from the shared metrics cache: it holds full-history wheels
+    # keyed by cycle_id, and a date-filtered wheel has the same id but fewer
+    # trades, so the cache would return the wrong wheel's figures.
+    metrics = cycle_metrics(
+        cycle, through, current_price=current_price, dividends=dividends, option_mark_prices=option_mark_prices
+    )
     payload = {key: value for key, value in asdict(metrics).items()}
     payload["start_date"] = _iso(metrics.start_date)
     payload["end_date"] = _iso(metrics.end_date)
@@ -1075,9 +1025,14 @@ def _close_return_pct(open_price: float | None, close_price: float | None, side:
     return 100.0 * gain / open_price
 
 
+# A ticker charge (ADR depositary fee, foreign tax withheld) listed with the
+# wheel's dividends, which it reduces.
+DIVIDEND_CHARGE_TYPE = "Dividend tax/fee"
+
+
 def _trade_log_txn_type(transaction: Transaction, dividend_row_ids: set[int]) -> str:
     if transaction.row_id in dividend_row_ids:
-        return "Dividend"
+        return "Dividend" if transaction.amount >= 0 else DIVIDEND_CHARGE_TYPE
     if transaction.action == BUY_STOCK:
         return "Buy Shares"
     if transaction.action == SELL_STOCK:
@@ -1177,6 +1132,22 @@ def _trade_log_raw_row(
     }
 
 
+def _dividend_split_payload(allocation: DividendAllocation) -> dict[str, Any] | None:
+    """How a dividend row's amount was split between this wheel and shares
+    held outside it, for the row's tooltip. ``None`` when the row went whole
+    by payment date (no dividend history for the ticker)."""
+    if allocation.method != SPLIT_BY_EX_DATE:
+        return None
+    return {
+        "paid": _money(allocation.row.amount),
+        "wheel_part": _money(allocation.amount),
+        "ex_date": _iso(allocation.ex_date),
+        "per_share": allocation.per_share,
+        "wheel_shares": round(allocation.wheel_shares, 4),
+        "paid_shares": round(allocation.paid_shares, 4),
+    }
+
+
 def _trade_log_engine_rows(cycle: Cycle, chain_of: dict[str, tuple[str, str]]) -> list[dict[str, Any]]:
     """Rows for one cycle taken from the engine's own structures -- exact
     ``cycle_id`` attribution, no date-boundary ambiguity, and (unlike a raw
@@ -1217,9 +1188,10 @@ def _trade_log_engine_rows(cycle: Cycle, chain_of: dict[str, tuple[str, str]]) -
                 "chain_id": chain_id,
                 "chain_status": chain_status,
                 "_sort": (leg.open_date, 0, 0),
+                "_fill": (leg.leg_id, None),
             }
         )
-        for close in leg.closes:
+        for close_index, close in enumerate(leg.closes):
             rows.append(
                 {
                     "type": _CLOSE_TYPE.get((close.action, leg.right), "Other"),
@@ -1245,6 +1217,7 @@ def _trade_log_engine_rows(cycle: Cycle, chain_of: dict[str, tuple[str, str]]) -
                     "chain_id": chain_id,
                     "chain_status": chain_status,
                     "_sort": (close.date, 1, 0),
+                    "_fill": (leg.leg_id, close_index),
                 }
             )
     return rows
@@ -1307,7 +1280,14 @@ def _cc_exit_share_blocks(
 
 
 def _lot_break_even_on(
-    cycle: Cycle, day: date, untracked_shares: float, *, same_day_lots_arrived: bool
+    cycle: Cycle,
+    day: date,
+    untracked_shares: float,
+    *,
+    same_day_lots_arrived: bool,
+    later_same_day_fills: frozenset = frozenset(),
+    opening_shares_left: float = 0.0,
+    opening_cost_per_share: float | None = None,
 ) -> float | None:
     """The per-lot Breakeven as it stood on ``day``: each tracked lot held
     then, at its raw cost less the option cash it had earned by then
@@ -1315,8 +1295,15 @@ def _lot_break_even_on(
     the summary's ``break_even_per_share`` is today; feeds the Trade Log's
     running Profit Target. ``same_day_lots_arrived``: whether the ledger has
     reached the share row that brings in a lot acquired on ``day`` (earlier
-    rows that day, e.g. the option side of an assignment, come before it)."""
-    credit = lot_option_credit(cycle, untracked_shares=untracked_shares, through=day)
+    rows that day, e.g. the option side of an assignment, come before it).
+    ``later_same_day_fills``: option fills on ``day`` that come after the
+    ledger row being figured, left out so the figure stops at that row.
+    ``opening_shares_left`` / ``opening_cost_per_share``: shares from before
+    the loaded history still held then, spread in at the same cost the row's
+    cost basis gives them (``profittarget.breakeven_over_same_shares``)."""
+    credit = lot_option_credit(
+        cycle, untracked_shares=untracked_shares, through=day, exclude_fills=later_same_day_fills
+    )
     weighted: list[tuple[float, float]] = []
     for lot in cycle.share_lots:
         arrived = lot.acquired < day or (lot.acquired == day and same_day_lots_arrived)
@@ -1326,17 +1313,28 @@ def _lot_break_even_on(
         if held > 1e-9:
             weighted.append((held, lot.basis_per_share - credit.by_lot.get(lot.lot_id, 0.0)))
     total = sum(qty for qty, _ in weighted)
-    return sum(qty * value for qty, value in weighted) / total if total > 1e-9 else None
+    return profittarget.breakeven_over_same_shares(
+        sum(qty * value for qty, value in weighted) / total if total > 1e-9 else None,
+        total,
+        opening_shares_left,
+        opening_cost_per_share,
+        credit.untracked,
+    )
 
 
 def _cc_exit_payload(result: ccexit.CcExit, ticker: str | None = None) -> dict[str, Any]:
     """The CC TO EXIT fields every table copies verbatim from its wheel.
-    ``cc_to_exit`` is the strike (sortable), ``None`` unless one qualified;
-    ``cc_to_exit_label`` is what to show instead (ALL SHARES COVERED / NO
-    QUALIFYING CC), ``None`` when there's a strike or no shares at all."""
-    pick = result.pick
+    ``cc_to_exit`` is the primary call's strike (sortable): the first call
+    that qualified, ``None`` when none did. ``cc_to_exit_calls_qualifying``
+    counts every qualifying call (one per 100 uncovered shares), so a table
+    can say when there are more. ``cc_to_exit_label`` is what to show instead
+    (ALL SHARES COVERED / NO QUALIFYING CC), ``None`` when there's a strike or
+    no shares at all."""
+    primary = result.primary
+    pick = primary.pick if primary else None
     return {
         "cc_to_exit": _money(result.strike),
+        "cc_to_exit_calls_qualifying": len(result.recommended_calls),
         "cc_to_exit_status": result.status,
         "cc_to_exit_label": ccexit.STATUS_LABELS.get(result.status),
         # The tooltip, as a structured card (wheel/tooltipcard.py); None with no shares.
@@ -1345,9 +1343,12 @@ def _cc_exit_payload(result: ccexit.CcExit, ticker: str | None = None) -> dict[s
             "shares_held": round(result.shares_held, 4),
             "covered_shares": round(result.covered_shares, 4),
             "uncovered_shares": round(result.uncovered_shares, 4),
-            "contracts": result.contracts,
-            "lot_cost": _money(result.lot_cost),
-            "preferred_min_exit": result.preferred_min_exit,
+            "unallocated_shares": round(result.unallocated_shares, 4),
+            # Every call, one per 100 uncovered shares, oldest first.
+            "calls": [_cc_call_payload(call) for call in result.calls],
+            "primary_call": primary.number if primary else None,
+            "lot_cost": _money(primary.lot_cost) if primary else None,
+            "strike_floor": _money(primary.floor) if primary else None,
             "expiry": _iso(result.expiry),
             "days_to_expiry": result.days_to_expiry,
             "delta": round(pick.delta, 4) if pick else None,
@@ -1359,7 +1360,7 @@ def _cc_exit_payload(result: ccexit.CcExit, ticker: str | None = None) -> dict[s
             # (stock + new call net premium + that earlier cash - sale fee).
             # The whole-wheel realized P&L is a separate Trade Log field.
             "stock_pnl_if_assigned": _money(pick.stock_pnl) if pick else None,
-            "prior_option_credit": _money(result.prior_credit),
+            "prior_option_credit": _money(primary.prior_credit) if primary else None,
             "sale_fee_if_assigned": _money(pick.sale_fee) if pick else None,
             "projected_assignment_pnl": _money(pick.projected_assignment_pnl) if pick else None,
             "expiry_in_window": result.expiry_in_window,
@@ -1376,8 +1377,24 @@ def _cc_exit_payload(result: ccexit.CcExit, ticker: str | None = None) -> dict[s
             "calculated_at": _iso_dt(result.calculated_at),
             # Historical resistance around the pick: context, never a
             # selection input. None without a recommended strike.
-            "resistance": _resistance_payload(result),
+            "resistance": _resistance_payload(primary) if primary else None,
         },
+    }
+
+
+def _cc_call_payload(call: ccexit.CallPlan) -> dict[str, Any]:
+    """One covered call's own figures, for the detail list and the card."""
+    pick = call.pick
+    return {
+        "number": call.number,
+        "status": call.status,
+        "reason": call.reason,
+        "lot_cost": _money(call.lot_cost),
+        "breakeven": _money(call.breakeven_per_share),
+        "strike_floor": _money(call.floor),
+        "strike": _money(call.strike),
+        "delta": round(pick.delta, 4) if pick and pick.delta is not None else None,
+        "projected_assignment_pnl": _money(pick.projected_assignment_pnl) if pick else None,
     }
 
 
@@ -1397,16 +1414,16 @@ def _price_zone_payload(zone: pricezones.PriceZone | None) -> dict[str, Any] | N
     }
 
 
-def _resistance_payload(result: ccexit.CcExit) -> dict[str, Any] | None:
+def _resistance_payload(call: ccexit.CallPlan) -> dict[str, Any] | None:
     """CC TO EXIT's one resistance result (``ccexit.resistance_context``):
     the most useful zone, where the strike sits against it, the nearest
     zone under / around / over the strike, and the advice for every
     qualifying strike (``ccexit.candidate_guidance``). ``zone`` is None with
     ``reason`` saying why there is no meaningful resistance."""
-    context = result.resistance
+    context = call.resistance
     if context is None:
         return None
-    guidance = [ccexit.candidate_guidance(result, candidate) for candidate in result.candidates]
+    guidance = [ccexit.candidate_guidance(call, candidate) for candidate in call.candidates]
     return {
         "found": context.zone is not None,
         "zone": _price_zone_payload(context.zone),
@@ -1531,6 +1548,45 @@ def _csp_to_enter_payload(result: cspentry.CspEntry, ticker: str | None = None) 
     }
 
 
+def _profit_target_payload(
+    result: profittarget.ProfitTarget, resistance: profittarget.Resistance
+) -> dict[str, Any]:
+    zone = result.resistance
+    return {
+        "profit_target": result.target,
+        "minimum_exit": result.minimum_exit,
+        "profit_target_explanation": result.explanation,
+        "profit_target_source": result.source,
+        "profit_target_resistance": (
+            {
+                "low": _money(zone.low),
+                "high": _money(zone.high),
+                "score": round(zone.score, 1),
+                "touches": zone.touches,
+                "last_touch": _iso(zone.touch_days[-1]),
+                "as_of": _iso(resistance.last_close_day),
+            }
+            if zone is not None
+            else None
+        ),
+        "profit_target_status": result.status,
+        "profit_target_tone": result.tone,
+        "profit_target_next_step": result.next_step,
+    }
+
+
+_PROFIT_TARGET_FIELDS = tuple(
+    _profit_target_payload(
+        profittarget.ProfitTarget(profittarget.STATUS_NO_SHARES), profittarget.Resistance()
+    )
+)
+
+
+def _profit_target_fields(wheel: dict[str, Any] | None) -> dict[str, Any]:
+    """The wheel's Profit Target fields, copied onto a table row as they are."""
+    return {key: (wheel or {}).get(key) for key in _PROFIT_TARGET_FIELDS}
+
+
 def wheel_target_gap_pct(
     wheel: dict[str, Any], csp_to_enter: dict[str, Any] | None, last_close: float | None
 ) -> float | None:
@@ -1585,13 +1641,123 @@ def open_wheel_pl_rows(wheels: Sequence[dict[str, Any]]) -> list[dict[str, Any]]
     return rows
 
 
+def _short_date(iso: str) -> str:
+    day = date.fromisoformat(iso)
+    return f"{day:%b} {day.day}, {day.year}"
+
+
+def _break_even_row_description(row: dict[str, Any]) -> str:
+    """One plain-English line saying what a ledger row was, for the Break-even
+    chart's tooltip: contracts, strike, expiry and fill price for an option,
+    share count and price for a stock row."""
+    quantity = row.get("quantity")
+    price = row.get("price")
+    if row["type"] == "Dividend":
+        return "Dividend paid on shares held"
+    if row["type"] == DIVIDEND_CHARGE_TYPE:
+        return "Tax or ADR fee taken from a dividend"
+    if row["type"] in _SHARE_ROW_TYPES:
+        shares = f"{quantity:g} shares" if quantity is not None else "Shares"
+        return f"{shares} at ${price:,.2f}" if price is not None else shares
+    parts = []
+    if quantity is not None:
+        code = row.get("type_code")
+        noun = "contract" if quantity == 1 else "contracts"
+        parts.append(f"{quantity:g} {code + ' ' if code else ''}{noun}")
+    if row.get("strike") is not None:
+        parts.append(f"${row['strike']:,.2f} strike")
+    if row.get("expiration"):
+        parts.append(f"expires {_short_date(row['expiration'])}")
+    if price is not None:
+        parts.append(f"at ${price:,.2f} per share")
+    return ", ".join(parts) or row["type"]
+
+
+def _break_even_history(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The Break-even chart's series: one point per ledger date, from the
+    first date the wheel held a whole share onward.
+
+    Reads only the ledger's own ``running_break_even`` column (already pinned
+    to the wheel's ``break_even_price`` on its last share-holding row), so
+    the chart can never disagree with the table or the summary. A date's
+    ``break_even`` is the value after its LAST row: several fills on one day
+    make one step, not several points with the same date label. Each fill
+    keeps its own before/after break-even and cash flow under
+    ``transactions`` so the tooltip can still show what each one did.
+    ``break_even`` is None for a date that ended holding under a whole share
+    (the line breaks there)."""
+    first_date = next((row["date"] for row in rows if row.get("running_break_even") is not None), None)
+    if first_date is None:
+        return []
+    history: list[dict[str, Any]] = []
+    previous_break_even: float | None = None
+    for row in rows:
+        after = row.get("running_break_even")
+        before = previous_break_even
+        previous_break_even = after
+        # Rows before the first share-holding date have no break-even; their
+        # cash is already inside the first point's value. Every row of that
+        # first date is kept, so its tooltip lists the whole day.
+        if row["date"] < first_date:
+            continue
+        if not history or history[-1]["date"] != row["date"]:
+            history.append(
+                {
+                    "date": row["date"],
+                    "break_even_before": before,
+                    "break_even": after,
+                    "net_cash_flow": 0.0,
+                    "transactions": [],
+                }
+            )
+        point = history[-1]
+        point["break_even"] = after
+        point["net_cash_flow"] = _money(point["net_cash_flow"] + (row.get("net_cash_flow") or 0.0))
+        point["transactions"].append(
+            {
+                "sequence": len(point["transactions"]) + 1,
+                "type": row["type"],
+                "description": _break_even_row_description(row),
+                "net_cash_flow": row.get("net_cash_flow"),
+                "break_even_before": before,
+                "break_even_after": after,
+            }
+        )
+    return history
+
+
+def _untracked_unrealized_pl(
+    untracked_shares: float, untracked_cost_per_share: float | None, current_price: float | None
+) -> float | None:
+    """Mark-to-market P&L of the untracked shares, at the broker's average cost.
+
+    0.0 when they have no cost on file (they can't be valued, so they stay out
+    as before), None when they have a cost but no price to mark them at."""
+    if untracked_shares <= 1e-9 or untracked_cost_per_share is None:
+        return 0.0
+    if current_price is None:
+        return None
+    return untracked_shares * (current_price - untracked_cost_per_share)
+
+
+def _wheel_breakeven(cash_flow_price: float | None, liquidation_price: float | None) -> float | None:
+    """The price the whole wheel must reach to be profitable under both views:
+    open options expire worthless (cash-flow) and everything closes today
+    (liquidation). Each is a $0 price on the same shares, and P&L rises one
+    share's worth per dollar, so the higher of the two is the lowest price that
+    clears both. A missing figure (no shares, or a figure <= 0 set to None)
+    places no constraint."""
+    known = [price for price in (cash_flow_price, liquidation_price) if price is not None]
+    return max(known) if known else None
+
+
 def _trade_log_entry(
     cycle: Cycle,
     transactions: Sequence[Transaction],
     through: date,
     *,
     name: str | None,
-    dividend_row_ids: set[int],
+    dividend_allocations: Sequence[DividendAllocation],
     dividends: float,
     current_price: float | None = None,
     also_tickers: frozenset[str] | set[str] = frozenset(),
@@ -1600,6 +1766,7 @@ def _trade_log_entry(
     untracked_shares: float = 0.0,
     untracked_cost_per_share: float | None = None,
     exit_chain: ccexit.ExitChain | None = None,
+    resistance: profittarget.Resistance | None = None,
     calculated_at: datetime | None = None,
     cc_exit_fees: ccexit.FeeModel | None = None,
 ) -> dict[str, Any]:
@@ -1627,6 +1794,8 @@ def _trade_log_entry(
         dividends=dividends,
         option_mark_prices=option_mark_prices,
     )
+
+    dividend_row_ids = {allocation.row.row_id for allocation in dividend_allocations}
 
     # A cycle holding no shares right now -- the fallback when a share-acquiring
     # row can't be matched to its own lot below.
@@ -1694,16 +1863,40 @@ def _trade_log_entry(
     # Fees/commission are combined here too (into Fees), matching every
     # option row above -- a column that's only ever populated on some rows
     # would be more confusing than informative.
+    # Dividend rows are the ones metrics.dividend_allocations_by_cycle gave
+    # this wheel, each showing only the wheel's part (the same amounts its
+    # `dividends` total adds up), not a date filter: one paid after the wheel
+    # sold its shares still belongs here, and one paid partly on shares held
+    # outside the wheel shows only the wheel's part.
+    share_rows = [
+        t
+        for t in transactions
+        if (t.underlying == cycle.underlying or t.underlying in also_tickers)
+        and cycle.start_date <= t.event_date <= end
+        and t.action in (BUY_STOCK, SELL_STOCK)
+        and t.row_id not in dividend_row_ids
+    ]
     rows += [
         {
             **_trade_log_raw_row(t, _trade_log_txn_type(t, dividend_row_ids), is_settled=_stock_or_dividend_settled(t)),
             "fees": _money(t.total_fees),
             "commission": None,
         }
-        for t in transactions
-        if (t.underlying == cycle.underlying or t.underlying in also_tickers)
-        and cycle.start_date <= t.event_date <= end
-        and (t.action in (BUY_STOCK, SELL_STOCK) or t.row_id in dividend_row_ids)
+        for t in share_rows
+    ]
+    rows += [
+        {
+            **_trade_log_raw_row(
+                allocation.row,
+                _trade_log_txn_type(allocation.row, dividend_row_ids),
+                is_settled=_stock_or_dividend_settled(allocation.row),
+            ),
+            "fees": _money(allocation.row.total_fees),
+            "commission": None,
+            "net_cash_flow": _money(allocation.amount),
+            "dividend_split": _dividend_split_payload(allocation),
+        }
+        for allocation in dividend_allocations
     ]
     attribution_note = (
         "The Fees column adds the broker's commission and its fees together. If one broker "
@@ -1731,6 +1924,7 @@ def _trade_log_entry(
     opening_cost = opening_shares * untracked_cost_per_share if opening_shares else 0.0
     running = 0.0
     shares_running = opening_shares
+    shares_added = 0.0
     last_break_even_idx = None
     # FIFO cost-basis replay, mirroring the engine's own _sell_shares_fifo: a
     # queue of [remaining, basis_price] lots in acquisition order, so a running
@@ -1745,6 +1939,18 @@ def _trade_log_entry(
     )
     # Dates whose share-buying row the replay below has already reached.
     share_arrival_dates: set[str] = set()
+    # Per row: the option fills later on the same day (rows are in ledger
+    # order), so a row's lot break-even counts its own fill and earlier ones
+    # only -- not calls sold further down that day's rows.
+    later_same_day_fills: list[frozenset] = [frozenset()] * len(rows)
+    fills_after: dict[str, set] = {}
+    for idx in range(len(rows) - 1, -1, -1):
+        day_fills = fills_after.setdefault(rows[idx]["date"], set())
+        later_same_day_fills[idx] = frozenset(day_fills)
+        if rows[idx].get("_fill") is not None:
+            day_fills.add(rows[idx]["_fill"])
+    for row in rows:
+        row.pop("_fill", None)
     for idx, row in enumerate(rows):
         running += row.get("net_cash_flow") or 0.0
         row["running_cash_flow"] = _money(running)
@@ -1752,7 +1958,11 @@ def _trade_log_entry(
             qty = row.get("signed_quantity") or 0.0
             shares_running += qty
             if qty > 0:
-                lot_queue.append([qty, row.get("price")])
+                shares_added += qty
+                # Cost per share as the engine's lot holds it: the row's own
+                # cash (fees included, exact fill), Price only without one.
+                cash = row.get("net_cash_flow")
+                lot_queue.append([qty, abs(cash) / qty if cash else row.get("price")])
                 share_arrival_dates.add(row["date"])
             elif qty < 0:
                 to_remove = -qty
@@ -1788,30 +1998,28 @@ def _trade_log_entry(
             # negative stock price. Same guard the summary's break_even_price
             # already applies; this row-level figure never had it.
             row["running_break_even"] = _money(row_be) if row_be > 0 else None
-            # Profit Target's floor, as of this row: the highest of running
-            # cost basis, the lot break-even (tracked lots' own break-evens
-            # as of this date) and running break-even -- the same three-way
-            # max the summary's profit_target uses (see below), so the line
-            # this builds agrees with the pinned final point. Never
-            # negative/zero: enough banked premium to push the floor at or
-            # below $0 means there's no price left to reach yet at this row
-            # (an insight covers it at the summary level), not a negative
-            # target.
+            # Minimum exit as of this row, from the same three costs as the
+            # summary's minimum_exit. Never Profit Target itself: the past
+            # resistance it adds belongs to today, not to this row's date.
+            # The queue is oldest first, so pre-history shares lead it.
+            sold_so_far = opening_shares + shares_added - shares_running
+            opening_left = max(0.0, opening_shares - sold_so_far)
             lot_be = _lot_break_even_on(
                 cycle,
                 date.fromisoformat(row["date"]),
                 untracked_shares,
                 same_day_lots_arrived=row["date"] in share_arrival_dates,
+                later_same_day_fills=later_same_day_fills[idx],
+                opening_shares_left=opening_left,
+                opening_cost_per_share=untracked_cost_per_share,
             )
             row["running_lot_break_even"] = _money(lot_be)
-            floor_candidates = [v for v in (running_cost_basis, lot_be, row_be) if v is not None]
-            row_floor = max(floor_candidates) if floor_candidates else None
-            row["running_profit_target"] = _profit_target(row_floor) if row_floor and row_floor > 0 else None
+            row["running_minimum_exit"] = profittarget.minimum_exit(running_cost_basis, lot_be, row_be)
             last_break_even_idx = idx
         else:
             row["running_break_even"] = None
             row["running_lot_break_even"] = None
-            row["running_profit_target"] = None
+            row["running_minimum_exit"] = None
 
     held_lots = [lot for lot in cycle.share_lots if lot.remaining > 1e-9]
     known = [lot for lot in held_lots if lot.basis_known and lot.basis_per_share is not None]
@@ -1838,9 +2046,13 @@ def _trade_log_entry(
         if break_even_lots
         else None
     )
-    total_fees_commissions = sum(
-        (row.get("fees") or 0.0) + (row.get("commission") or 0.0) for row in rows
-    )
+    # The engine's exact total (every leg's opening and closing fees, every
+    # share purchase's and sale's), the same figure the account totals add up.
+    # Not the sum of the ledger rows' Fees cells: a broker order that closed
+    # contracts opened at different times is split into one row per group,
+    # each with its share of the fee rounded to the cent, so those cells can
+    # sum a cent or two away from what was actually charged.
+    total_fees_commissions = metrics.fees
 
     # P&L per day a position was actually held: total realized P&L of every
     # completed open->close leg (roll segments included) over the sum of their
@@ -1873,7 +2085,15 @@ def _trade_log_entry(
     # close in on (see profit_target below).
     open_option_pl_at_expiry = metrics.option_open_premium
     non_stock_pl = metrics.option_realized_pl + metrics.stock_realized_pl + dividends + open_option_pl_at_expiry
-    stock_unrealized = metrics.stock_unrealized_pl
+    # Untracked shares join the stock leg at the broker's average cost, so mark-to-
+    # market P&L covers every share the break-evens cover. Unknown when any of them
+    # has a cost but no price, or a tracked share has no price.
+    untracked_unrealized = _untracked_unrealized_pl(untracked_shares, untracked_cost_per_share, current_price)
+    stock_unrealized = (
+        None
+        if (shares_held > 1e-9 and metrics.stock_unrealized_pl is None) or untracked_unrealized is None
+        else (metrics.stock_unrealized_pl or 0.0) + untracked_unrealized
+    )
     # Where the campaign really stands right now, vs both the realized-only
     # figure and the conservative break-even above: each open leg is priced
     # at its actual current cost to close (`option_open_pl`, from a broker
@@ -1910,11 +2130,38 @@ def _trade_log_entry(
     if break_even_price is not None and break_even_price <= 0:
         break_even_price = None
 
+    # Two break-evens, kept apart because they answer different questions:
+    #   break_even_price (cash-flow): open options valued at expiry, i.e. every
+    #     open premium kept -- the fixed line the chart's history is built on.
+    #   liquidation_break_even_price: the share price at which closing
+    #     everything today (open options bought back at their current mark,
+    #     every share sold) nets to $0 -- exactly where mark_to_market_pl = 0.
+    # It spreads over the same shares mark_to_market_pl marks: known-cost lots
+    # plus untracked shares at the broker's average cost (costed_qty /
+    # costed_total, the same cost basis as above), so (price -
+    # liquidation_break_even_price) x liquidation_break_even_shares ==
+    # mark_to_market_pl before cent rounding. An estimate whenever an open leg
+    # had no price (open_option_pl_marked).
+    liquidation_break_even_shares = costed_qty
+    liquidation_break_even_price = (
+        (
+            costed_total
+            - (metrics.option_realized_pl + metrics.option_open_pl + metrics.stock_realized_pl + dividends)
+        )
+        / liquidation_break_even_shares
+        if liquidation_break_even_shares > 1e-9
+        else None
+    )
+    if liquidation_break_even_price is not None and liquidation_break_even_price <= 0:
+        liquidation_break_even_price = None
+    # Wheel Breakeven: the higher of the two (see _wheel_breakeven). Drives the
+    # Wheel Breakeven column, CC TO EXIT's underwater switch and Profit Target.
+    wheel_breakeven_price = _wheel_breakeven(break_even_price, liquidation_break_even_price)
+
     # Two distinct, phase-gated concepts -- never blended into one number:
-    #   wheel_phase == "cc"  (holding shares): profit_target (a stable,
-    #     cost-basis-anchored profitable-exit threshold -- deliberately NOT
-    #     including current_price/last_close, so it stays a fixed line price
-    #     can actually close in on and cross).
+    #   wheel_phase == "cc"  (holding shares): profit_target
+    #     (wheel/profittarget.py) -- the costs or the nearest past resistance,
+    #     whichever is higher, never today's price itself.
     #   wheel_phase == "csp" (no shares yet): the next step is a fresh put;
     #     its strike is CSP TO ENTER, a per-ticker figure (wheel/cspentry.py)
     #     read from the payload's top-level ``csp_to_enter`` map, not stored
@@ -1924,7 +2171,6 @@ def _trade_log_entry(
     # CC TO EXIT (below) is separate again: the next call's strike for the
     # uncovered shares alone, never this whole-position cost or break-even.
     wheel_phase = None
-    profit_target = profit_target_explanation = None
     holding_shares = shares_held + untracked_shares > 1e-9
     cc_exit = ccexit.calculate_cc_to_exit(
         share_blocks=_cc_exit_share_blocks(
@@ -1942,22 +2188,37 @@ def _trade_log_entry(
         calculated_at=calculated_at,
         fees=cc_exit_fees or ccexit.FeeModel(),
         resistance=exit_chain.resistance if exit_chain else None,
+        position_breakeven=wheel_breakeven_price,
     )
     if holding_shares:
         wheel_phase = "cc"
-        floor = _profit_target_floor(cost_basis, break_even, break_even_price)
-        if floor is not None:
-            profit_target = _profit_target(floor)
-            profit_target_explanation = _profit_target_explanation(
-                floor, profit_target, cost_basis, break_even, break_even_price
-            )
-        else:
-            profit_target_explanation = (
-                "No profit target: these shares were bought before your oldest loaded "
-                "history file, so what you paid for them is unknown."
-            )
     elif current_price is not None:
         wheel_phase = "csp"
+    target_break_even = profittarget.breakeven_over_same_shares(
+        break_even,
+        sum(qty for qty, _ in break_even_lots),
+        untracked_shares if untracked_costed else 0.0,
+        untracked_cost_per_share,
+        lot_credit.untracked,
+    )
+    resistance = resistance or profittarget.Resistance()
+    target = profittarget.calculate_profit_target(
+        holding_shares=holding_shares,
+        cost_basis=cost_basis,
+        breakeven=target_break_even,
+        wheel_breakeven=wheel_breakeven_price,
+        resistance=resistance,
+        current_price=current_price,
+        profit_now=mark_to_market_pl,
+        cc_exit=cc_exit,
+        open_call_strikes=[
+            leg.strike for leg in cycle.legs if leg.is_open and leg.side == SHORT and leg.strategy == COVERED_CALL
+        ],
+        # Said only when it matters: the figure then differs from the
+        # Breakeven column, which covers the tracked shares alone.
+        breakeven_covers_older_shares=untracked_costed and _money(target_break_even) != _money(break_even),
+    )
+    profit_target = target.target
 
     # If the wheel still holds shares, pin the last share-holding row of the
     # ledger exactly to the summary's Break-even price. The running figure above
@@ -1971,13 +2232,28 @@ def _trade_log_entry(
     # summary's dash is only about the present.
     if last_break_even_idx is not None and break_even_shares > 1e-9:
         rows[last_break_even_idx]["running_break_even"] = _money(break_even_price)
-        rows[last_break_even_idx]["running_profit_target"] = profit_target
+        rows[last_break_even_idx]["running_minimum_exit"] = target.minimum_exit
         rows[last_break_even_idx]["running_cost_basis"] = _money(cost_basis)
 
     dollars_to_break_even = (
         break_even_shares * (break_even_price - current_price)
         if break_even_price is not None and current_price is not None
         else None
+    )
+    # The same gaps per share and for the whole position, for the Break-even
+    # chart's readout. Positive = the price still has to rise that much; both
+    # totals use the shares break_even_price is spread over, so
+    # per-share gap x break_even_shares == the total (before cent rounding).
+    break_even_gap_per_share = (
+        break_even_price - current_price
+        if break_even_price is not None and current_price is not None
+        else None
+    )
+    profit_target_gap_per_share = (
+        profit_target - current_price if profit_target is not None and current_price is not None else None
+    )
+    dollars_to_profit_target = (
+        break_even_shares * profit_target_gap_per_share if profit_target_gap_per_share is not None else None
     )
 
     # A waterfall from gross premium sold down to where the wheel stands now.
@@ -1996,8 +2272,19 @@ def _trade_log_entry(
     def _anchor(label: str, kind: str) -> None:
         pl_bridge.append({"label": label, "delta": None, "running": _money(_run), "kind": kind})
 
-    _step("Premium sold", metrics.premium_received)
-    _step("Bought back shorts", metrics.wheel_core_realized_pl - metrics.premium_received)
+    # Wheel book (unpaired CSPs + covered calls): realized = premium sold +
+    # bought back - premium still riding on open legs (the open legs come back
+    # below, marked to market). Spreads and hedges are their own books.
+    wheel_book = metrics.option_books[WHEEL_BOOK]
+    # "Wheel premium sold", not "Premium sold": spread premium is in its own
+    # step, so this is less than the Premium sold card whenever spreads exist.
+    _step("Wheel premium sold", wheel_book["premium_sold"])
+    if wheel_book["bought_back"]:
+        _step("Bought back", wheel_book["bought_back"])
+    if wheel_book["open_premium"]:
+        _step("Premium on open options", -wheel_book["open_premium"])
+    if metrics.spread_realized_pl:
+        _step("Spread P&L", metrics.spread_realized_pl)
     if metrics.hedge_realized_pl:
         _step("Hedge P&L", metrics.hedge_realized_pl)
     _anchor("Option P&L", "subtotal")
@@ -2034,6 +2321,14 @@ def _trade_log_entry(
         "untracked_cost_per_share": _money(untracked_cost_per_share) if untracked_costed else None,
         "open_contracts": round(sum(leg.remaining_contracts for leg in cycle.legs if leg.is_open), 4),
         "gross_premium_received": _money(metrics.premium_received),
+        # The same short-leg credits before their opening commission + fees.
+        "premium_sold_before_fees": _money(
+            sum(book["premium_sold_before_fees"] for book in metrics.option_books.values())
+        ),
+        # Per book (wheel / spread / hedge): premium sold before and after
+        # opening fees, buybacks, longs, realized and open P&L. Sums to the
+        # totals above; see metrics.option_books.
+        "option_books": _money_books(metrics.option_books),
         "option_realized_pl": _money(metrics.option_realized_pl),
         "stock_realized_pl": _money(metrics.stock_realized_pl),
         "net_realized_pl": _money(metrics.net_realized_pl),
@@ -2045,11 +2340,27 @@ def _trade_log_entry(
         "holding_mtm_pl": holding_mtm_pl,
         "current_price": _money(current_price),
         "break_even_price": _money(break_even_price),
+        "wheel_breakeven_price": _money(wheel_breakeven_price),
         "dollars_to_break_even": _money(dollars_to_break_even),
+        "break_even_shares": round(break_even_shares, 4),
+        "liquidation_break_even_price": _money(liquidation_break_even_price),
+        "liquidation_break_even_shares": round(liquidation_break_even_shares, 4),
+        # Positive = the price still has to rise this much for MTM P&L to reach $0.
+        "liquidation_break_even_gap_per_share": _money(
+            liquidation_break_even_price - current_price
+            if liquidation_break_even_price is not None and current_price is not None
+            else None
+        ),
+        "break_even_gap_per_share": _money(break_even_gap_per_share),
+        "profit_target_gap_per_share": _money(profit_target_gap_per_share),
+        "dollars_to_profit_target": _money(dollars_to_profit_target),
+        # Break-even chart series (see _break_even_history) and the date its
+        # last step runs to: today for an open wheel, its end for a closed one.
+        "break_even_history": _break_even_history(rows),
+        "break_even_history_through": _iso(end),
         "wheel_phase": wheel_phase,  # "cc" | "csp" | None -- current snapshot only
-        "profit_target": profit_target,
-        "profit_target_explanation": profit_target_explanation,
-        "profit_target_cushion_pct": PROFIT_TARGET_CUSHION_PCT,
+        **_profit_target_payload(target, resistance),
+        "profit_target_cushion_pct": profittarget.PROFIT_TARGET_CUSHION_PCT,
         **_cc_exit_payload(cc_exit, cycle.underlying),
         "pl_bridge": pl_bridge,
         "insights": wheel_insights(
@@ -2058,7 +2369,7 @@ def _trade_log_entry(
             current_price=current_price,
             cost_basis=cost_basis,
             dividends=dividends,
-            break_even_price=break_even_price,
+            break_even_price=wheel_breakeven_price,
             mark_to_market_pl=mark_to_market_pl,
             pre_history_cost_known=untracked_costed,
         ),
@@ -2101,7 +2412,12 @@ def _trade_log_entry(
         # Weekly PPD track for this one wheel. Empty for a non-wheel cycle --
         # profit_per_day is withheld there, so a running PPD makes no sense.
         "ppd_series": (
-            weekly_ppd_series(realized_pl_series([cycle]), cycle.start_date, through)
+            # A closed wheel's PPD stops at its own end date, as profit_per_day does.
+            weekly_ppd_series(
+                realized_pl_series([cycle]),
+                wheel_open_intervals([cycle], cycle.end_date or through),
+                cycle.end_date or through,
+            )
             if cycle.is_wheel
             else []
         ),
@@ -2198,6 +2514,7 @@ def _directional_leg_row(
     leg: OptionLeg,
     *,
     through: date,
+    today: date,
     current_price: float | None,
     option_mark_prices: dict[str, float],
     chain_quotes: dict[tuple[str, date, float, str], marketdata.OptionContractQuote],
@@ -2251,7 +2568,7 @@ def _directional_leg_row(
             extrinsic_value = market_value - intrinsic_total
             extrinsic_value_pct = 100.0 * extrinsic_value / market_value if market_value > 1e-9 else None
 
-    days_to_expiry = (leg.expiry - through).days
+    days_to_expiry = (leg.expiry - today).days
     quote = chain_quotes.get((leg.underlying, leg.expiry, leg.strike, leg.right)) if is_open else None
     implied_volatility = quote.implied_volatility if quote else None
     # Liquidity read for the roll/exit checklist -- the same chain quote
@@ -2303,7 +2620,7 @@ def _directional_leg_row(
         "days_to_expiry": days_to_expiry,
         "open_date": _iso(leg.open_date),
         "close_date": _iso(leg.close_date),
-        "days_held": leg.days_held if not is_open else (through - leg.open_date).days,
+        "days_held": leg.days_held if not is_open else (today - leg.open_date).days,
         "is_open": is_open,
         "outcome": leg.outcome,
         "contracts_opened": round(leg.contracts, 4),
@@ -2355,6 +2672,7 @@ def _build_directional_card(
     cycle: Cycle,
     through: date,
     *,
+    today: date | None = None,
     current_price: float | None,
     option_mark_prices: dict[str, float],
     chain_quotes: dict[tuple[str, date, float, str], marketdata.OptionContractQuote],
@@ -2385,6 +2703,7 @@ def _build_directional_card(
         _directional_leg_row(
             leg,
             through=through,
+            today=today or through,
             current_price=current_price,
             option_mark_prices=option_mark_prices,
             chain_quotes=chain_quotes,
@@ -2544,6 +2863,7 @@ def _open_hedge_entry(
     leg,
     through: date,
     *,
+    today: date | None = None,
     name: str | None,
     current_price: float | None,
     dividends: float,
@@ -2571,8 +2891,9 @@ def _open_hedge_entry(
     doesn't apply once the leg is actually EXPIRING -- time pressure is the
     more useful thing to surface there regardless of moneyness.
     """
-    days_to_expiry = (leg.expiry - through).days
-    days_open = max((through - leg.open_date).days, 0)
+    today = today or through
+    days_to_expiry = (leg.expiry - today).days
+    days_open = max((today - leg.open_date).days, 0)
     cost = abs(leg.open_cash)  # debit paid, as a positive number
     contracts = leg.remaining_contracts
     is_put = leg.right == "P"
@@ -2772,14 +3093,14 @@ def _open_position_row(
     leg,
     through: date,
     *,
+    today: date | None = None,
     name: str | None,
     last_close: float | None,
     prev_close: float | None,
     cost_basis: float | None,
     wheel_breakeven: float | None,
     wheel_phase: str | None = None,
-    profit_target: float | None = None,
-    profit_target_explanation: str | None = None,
+    profit_target_fields: dict[str, Any] | None = None,
     cc_exit_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One open option leg -- a short covered call / cash-secured put, or a long
@@ -2883,7 +3204,7 @@ def _open_position_row(
         "right": leg.right,
         "strike": leg.strike,
         "expiration": _iso(leg.expiry),
-        "days_to_expiry": (leg.expiry - through).days,
+        "days_to_expiry": (leg.expiry - (today or through)).days,
         "open_date": _iso(leg.open_date),
         "contracts": round(contracts, 4),
         # Signed like the Trade Log's signed_quantity: a long leg reads positive,
@@ -2894,8 +3215,7 @@ def _open_position_row(
         "breakeven": _money(breakeven),
         "wheel_breakeven": _money(wheel_breakeven),
         "wheel_phase": wheel_phase,
-        "profit_target": _money(profit_target),
-        "profit_target_explanation": profit_target_explanation,
+        **(profit_target_fields or _profit_target_fields(None)),
         **(cc_exit_fields or _cc_exit_fields(None)),
         "moneyness_pct": round(moneyness_pct, 2) if moneyness_pct is not None else None,
         "in_the_money": in_the_money,
@@ -3170,10 +3490,9 @@ def _no_contract_open_position_row(
         "open_price": None,
         "net_premium": None,
         "breakeven": _money(breakeven),
-        "wheel_breakeven": _money(wheel.get("break_even_price")),
+        "wheel_breakeven": _money(wheel.get("wheel_breakeven_price")),
         "wheel_phase": wheel.get("wheel_phase"),
-        "profit_target": wheel.get("profit_target"),
-        "profit_target_explanation": wheel.get("profit_target_explanation"),
+        **_profit_target_fields(wheel),
         **_cc_exit_fields(wheel),
         "moneyness_pct": None,
         "in_the_money": None,
@@ -3306,6 +3625,41 @@ def _fetch_option_chain(
         return pair, None, f"could not fetch option chain for {ticker} {expiry.isoformat()}: {error}"
 
 
+def newest_option_marks(
+    *sources: Sequence[tuple[str, float, date | None]],
+) -> dict[str, tuple[float, date | None]]:
+    """``{occ_symbol: (price, as-of date)}`` keeping, per contract, the price
+    with the latest as-of date across every source given (each a sequence of
+    ``(occ_symbol, last price, as-of date)``). An unknown date ranks oldest;
+    on an equal date the later source wins, so the caller lists the source
+    it trusts more last (the live chain after a broker Positions file).
+    Prices are taken as given: never averaged, rounded or adjusted."""
+    best: dict[str, tuple[float, date | None]] = {}
+    for source in sources:
+        for occ_symbol, price, as_of in source:
+            current = best.get(occ_symbol)
+            if current is None or (as_of or date.min) >= (current[1] or date.min):
+                best[occ_symbol] = (price, as_of)
+    return best
+
+
+def open_option_mark_status(
+    cycle: Cycle, marks: dict[str, tuple[float, date | None]], latest_session: date
+) -> dict[str, Any]:
+    """How trustworthy a cycle's open-option prices are, for the UI to say so:
+    ``as_of`` the oldest price date among its open legs, ``unpriced`` legs
+    with no price at all (valued at their whole premium), ``stale`` legs whose
+    price predates ``latest_session`` (a newer close exists) or has no date."""
+    open_legs = [leg for leg in cycle.legs if leg.is_open]
+    priced = [marks[leg.occ_symbol] for leg in open_legs if leg.occ_symbol in marks]
+    dates = [as_of for _, as_of in priced if as_of is not None]
+    return {
+        "open_option_marks_as_of": _iso(min(dates)) if dates else None,
+        "open_option_legs_unpriced": len(open_legs) - len(priced),
+        "open_option_legs_stale": sum(1 for _, as_of in priced if as_of is None or as_of < latest_session),
+    }
+
+
 def prefetch_option_chains() -> None:
     """Refresh together every chain the previous refresh read, ahead of the
     builds that read them one account and one card at a time.
@@ -3372,6 +3726,7 @@ class Dashboard:
         position_paths: str | Sequence[str] | None = None,
         account_number: str | None = None,
         opening_balance: tuple[date, float] | None = None,
+        account_balances: Sequence[tuple[date, float]] = (),
     ):
         # A manual stand-in for a real, earlier Positions snapshot -- see
         # data/accounts.json's "opening_balances" (wheel/accounts.py's module
@@ -3380,6 +3735,10 @@ class Dashboard:
         # Total value, Capital deployed, and every other current-state figure
         # still come only from real, itemized Positions data.
         self.opening_balance = opening_balance
+        # Every account value typed in accounts.json, for returns over a
+        # selected date range (_build_account_return); the earliest one is
+        # ``opening_balance``.
+        self.account_balances = tuple(account_balances) or ((opening_balance,) if opening_balance else ())
         if csv_path is None:
             csv_path = discover_exports()
         paths = [csv_path] if isinstance(csv_path, str) else list(csv_path)
@@ -3482,6 +3841,7 @@ class Dashboard:
         # {TICKER: CSP TO ENTER payload}: built once per price refresh and
         # read by every surface, so they can only ever agree.
         self._csp_to_enter: dict[str, dict[str, Any]] | None = None
+        self._support_risk: dict[str, dict[str, Any]] | None = None
         # _cycle_metrics (below) is called 2-3 times per cycle per build --
         # the cycle list, the trade log, and the hedge banner each want it --
         # always with the same (cycle, through, current_price, dividends)
@@ -3597,6 +3957,22 @@ class Dashboard:
         self._price_warnings = warnings
         return prices
 
+    def _unpriced_share_warnings(self, current_prices: dict[str, float | None]) -> list[str]:
+        """One line per held ticker with no price: its unrealized P/L counts as
+        $0 in the totals, which must not look like a real zero."""
+        unpriced = sorted(
+            {
+                cycle.underlying
+                for cycle in self.all_cycles
+                if current_prices.get(cycle.underlying) is None
+                and any(lot.remaining > 1e-9 for lot in cycle.share_lots)
+            }
+        )
+        return [
+            f"{ticker} has no price right now, so its unrealized gain or loss is missing from the totals"
+            for ticker in unpriced
+        ]
+
     def _price_stats(self, tickers: Sequence[str]) -> dict[str, dict[str, float | None]]:
         """Per-ticker ``{"last", "vol_annual_pct", "price_position"}`` -- the same
         two-pass fetch ``_current_prices`` documents (cache/memo first, then a
@@ -3663,6 +4039,24 @@ class Dashboard:
             if price is not None and ticker in out:
                 out[ticker]["last"] = price
         return out
+
+    def _dividend_history(self) -> dict[str, list[marketdata.DividendEvent]]:
+        """Yahoo's ex-dates and cash per share for every ticker this account
+        was paid a dividend on (``marketdata.get_dividend_history``,
+        disk-cached), used to split each payment between a wheel and shares
+        held outside it. Fetched once per Dashboard; fetch warnings append to
+        ``self._price_warnings``. A ticker missing here falls back to the
+        payment-date rule (see ``metrics.dividend_allocations_by_cycle``)."""
+        cached = getattr(self, "_dividend_history_memo", None)
+        if cached is not None:
+            return cached
+        tickers = sorted({t.underlying for t in cf.dividend_transactions(self.transactions) if t.underlying})
+        history: dict[str, list[marketdata.DividendEvent]] = {}
+        if tickers:
+            history, warnings = marketdata.get_dividend_history(tickers)
+            self._price_warnings.extend(warnings)
+        self._dividend_history_memo = history
+        return history
 
     def _option_expirations(self, tickers: Sequence[str]) -> dict[str, list[date]]:
         """Per-ticker known/listed option expiration dates
@@ -3909,7 +4303,7 @@ class Dashboard:
         earliest_real = account_snapshots[0].as_of.date()
         if self.opening_balance and self.opening_balance[0] < earliest_real:
             opening_day, opening_value = self.opening_balance
-            opening_label = "Opening balance (configured in accounts.json)"
+            opening_label = "Starting value you entered"
             opening_source = "accounts.json"
         elif len(account_snapshots) >= 2:
             opening_day = earliest_real
@@ -3921,9 +4315,7 @@ class Dashboard:
                 "available": False,
                 "warnings": [
                     "Two Portfolio Positions exports taken on different dates are needed to "
-                    "work out a return, and only one is on file so far. Add a second export, "
-                    "or set an 'opening_balances' entry for this account in "
-                    "data/accounts.json to supply an earlier starting value by hand."
+                    "work out a return, and only one is on file so far. Add a second export."
                 ],
             }
 
@@ -3943,7 +4335,10 @@ class Dashboard:
             source=opening_source,
             kind="OPENING_BALANCE",
         )
-        all_events = [opening_event] + [event for event in events if event.date > opening_day]
+        all_events = [opening_event] + [
+            # Money moved after the ending value was taken isn't in that value.
+            event for event in events if opening_day < event.date <= as_of
+        ]
 
         valuation_dates = sorted({opening_day, *(snapshot.as_of.date() for snapshot in account_snapshots)})
         actual_terminal_value = account_snapshots[-1].total_value
@@ -3968,6 +4363,9 @@ class Dashboard:
                     "name": ticker,
                     "terminal_value": _money(index_result.benchmark_terminal_value),
                     "xirr_pct": _money(index_result.benchmark_xirr_pct),
+                    "return_pct": _money(
+                        bm.headline_return(index_result.benchmark_xirr_pct, opening_day, as_of)[0]
+                    ),
                     "value_added": _money(index_result.value_added),
                 }
             )
@@ -3976,6 +4374,8 @@ class Dashboard:
         result = bm.compare_to_benchmark(
             all_events, actual_terminal_value, index_values[primary].get(as_of), as_of
         )
+
+        return_pct, annualized = bm.headline_return(result.actual_xirr_pct, opening_day, as_of)
 
         def _series_point(day: date, actual: float) -> dict[str, Any]:
             point = {"as_of": day.isoformat(), "actual_value": _money(actual)}
@@ -4005,9 +4405,12 @@ class Dashboard:
                 }
                 for event in all_events
             ],
+            "period_start": opening_day.isoformat(),
             "actual": {
                 "terminal_value": _money(result.actual_terminal_value),
                 "xirr_pct": _money(result.actual_xirr_pct),
+                "return_pct": _money(return_pct),
+                "return_annualized": annualized,
             },
             "benchmark": benchmark_entries[0],
             "benchmarks": benchmark_entries,
@@ -4015,7 +4418,90 @@ class Dashboard:
             "series": series,
         }
 
-    def _build_wheel_return(self, current_prices: dict[str, float]) -> dict[str, Any]:
+    def _build_account_return(self, start: date | None, end: date | None) -> dict[str, Any]:
+        """The whole account's money-weighted return over the page's date
+        range (``Filters.start``/``end``), or over everything on file with no
+        range selected. Ticker and status filters don't apply: account values
+        exist only for the whole account.
+
+        A range whose first or last day has no account value on file is
+        unavailable, with that day in ``missing_value_on``: the value is never
+        estimated and no other period is passed off as the selected one.
+        ``since_first_value`` always carries the longest period that can be
+        measured, labeled with its own dates.
+        """
+        if not self.snapshots or not self.transactions:
+            return {"available": False, "missing_value_on": None}
+        primary_account = latest_snapshot(self.snapshots).account_number
+        # A broker file's own value wins over one typed for the same day.
+        by_day = {
+            day: bm.AccountBalance(day, amount, "accounts.json") for day, amount in self.account_balances
+        }
+        for snapshot in sorted(self.snapshots, key=lambda item: item.as_of):
+            if snapshot.account_number == primary_account:
+                day = snapshot.as_of.date()
+                by_day[day] = bm.AccountBalance(day, snapshot.total_value, "Positions file")
+        balances = list(by_day.values())
+        flows, _ = bm.external_cashflows(self.transactions)
+        first_activity = min(t.event_date for t in self.transactions)
+
+        def measure(window: bm.ReturnWindow, range_selected: bool) -> dict[str, Any]:
+            opening, closing = window.opening, window.closing
+            events = [
+                bm.CashFlowEvent(opening.day, opening.value, "Account value", opening.source, "OPENING_BALANCE")
+            ] + [event for event in flows if opening.day < event.date <= closing.day]
+            return bm.account_return(events, closing.value, closing.day, range_selected=range_selected)
+
+        range_selected = start is not None or end is not None
+        whole = bm.return_window(balances, None, None, first_activity)
+        since_first_value = measure(whole, False) if whole.opening is not None else None
+        window = bm.return_window(balances, start, end, first_activity)
+        if window.opening is not None:
+            result = measure(window, range_selected)
+        else:
+            result = {
+                "available": False,
+                "range_selected": range_selected,
+                "missing_value_on": _iso(window.missing),
+            }
+        return {**result, "since_first_value": since_first_value}
+
+    def _wheel_valuation(
+        self, index_points: Sequence[Any], index_live_price: float | None
+    ) -> tuple[date, Any]:
+        """``(valuation date, index price lookup)`` for the wheel comparison.
+
+        The shares are marked at their latest price, so the index has to be
+        priced at the same moment: its live price when there is one, else its
+        latest close. Never before the last trade.
+        """
+        valuation_date = max(
+            [
+                day
+                for day in (
+                    self.last_date,
+                    index_points[-1].day if index_points else None,
+                    marketdata.latest_price_day() if index_live_price is not None else None,
+                )
+                if day
+            ]
+            or [date.today()]
+        )
+
+        def price(day: date):
+            if index_live_price is not None and day >= valuation_date:
+                return marketdata.PricePoint(day, index_live_price)
+            return marketdata.price_on_or_before(index_points, day)
+
+        return valuation_date, price
+
+    def _build_wheel_return(
+        self,
+        current_prices: dict[str, float],
+        *,
+        option_mark_prices: dict[str, float] | None = None,
+        index_prices: dict[str, float | None] | None = None,
+    ) -> dict[str, Any]:
         """Money-weighted (XIRR) return isolated to just the wheel -- see
         ``wheel.metrics.wheel_cash_flow_events``/``wheel_terminal_value`` for
         what counts and why (option legs and assignment-sourced share lots
@@ -4048,8 +4534,6 @@ class Dashboard:
                 ],
             }
 
-        through = self.last_date or date.today()
-        terminal_value = wheel_terminal_value(self.all_cycles, through, current_prices)
         cash_flow_events = [
             bm.CashFlowEvent(date=event_date, amount=amount, label=label, source="wheel", kind="WHEEL")
             for event_date, amount, label in events
@@ -4058,16 +4542,28 @@ class Dashboard:
         warnings: list[str] = []
         benchmark_entries: list[dict[str, Any]] = []
         result = None
+        start = min(event.date for event in cash_flow_events)
+        valuation_date = None
         for ticker in BENCHMARK_TICKERS:
             points, index_warnings = marketdata.get_price_series(ticker)
             warnings.extend(index_warnings)
-            index_terminal = bm.simulate_benchmark(
-                cash_flow_events,
-                through,
-                lambda day, _points=points: marketdata.price_on_or_before(_points, day),
-            )
+            index_date, price = Dashboard._wheel_valuation(self, points, (index_prices or {}).get(ticker))
+            if valuation_date is None:
+                valuation_date = index_date
+                terminal_value = wheel_terminal_value(
+                    self.all_cycles, valuation_date, current_prices, option_mark_prices
+                )
+            unavailable_reason = None
+            index_terminal = None
+            if bm.replay_goes_negative(cash_flow_events, price):
+                unavailable_reason = (
+                    f"Not compared with {ticker}: this wheel took out more money than the same "
+                    f"dollars in {ticker} would have held at the time."
+                )
+            else:
+                index_terminal = bm.simulate_benchmark(cash_flow_events, valuation_date, price)
             index_result = bm.compare_to_benchmark(
-                cash_flow_events, terminal_value, index_terminal, through
+                cash_flow_events, terminal_value, index_terminal, valuation_date
             )
             if result is None:
                 result = index_result  # the primary index drives the headline
@@ -4076,7 +4572,11 @@ class Dashboard:
                     "name": ticker,
                     "terminal_value": _money(index_result.benchmark_terminal_value),
                     "xirr_pct": _money(index_result.benchmark_xirr_pct),
+                    "return_pct": _money(
+                        bm.headline_return(index_result.benchmark_xirr_pct, start, valuation_date)[0]
+                    ),
                     "value_added": _money(index_result.value_added),
+                    "unavailable_reason": unavailable_reason,
                 }
             )
 
@@ -4090,12 +4590,16 @@ class Dashboard:
                 ],
             }
 
+        return_pct, annualized = bm.headline_return(result.actual_xirr_pct, start, valuation_date)
         payload: dict[str, Any] = {
             "available": True,
             "warnings": warnings,
-            "as_of": through.isoformat(),
+            "as_of": valuation_date.isoformat(),
+            "period_start": start.isoformat(),
             "terminal_value": _money(result.actual_terminal_value),
             "xirr_pct": _money(result.actual_xirr_pct),
+            "return_pct": _money(return_pct),
+            "return_annualized": annualized,
             "cash_flow_events": [
                 {"date": event.date.isoformat(), "amount": _money(event.amount), "label": event.label}
                 for event in sorted(cash_flow_events, key=lambda event: event.date)
@@ -4120,9 +4624,16 @@ class Dashboard:
         engine structure.
         """
         through = self.last_date or date.today()
-        dividend_row_ids = {t.row_id for t in cf.dividend_transactions(self.transactions)}
-        dividends = dividends_by_cycle(self.all_cycles, self.transactions)
-        option_mark_prices = self._option_mark_prices()
+        dividend_allocations = dividend_allocations_by_cycle(
+            self.all_cycles, self.transactions, self._dividend_history(), self._untracked_shares_by_cycle()
+        )
+        dividends = {
+            cycle_id: round(sum(allocation.amount for allocation in allocations), 2)
+            for cycle_id, allocations in dividend_allocations.items()
+        }
+        option_marks = self._option_marks()
+        option_mark_prices = {occ: price for occ, (price, _) in option_marks.items()}
+        latest_session = marketdata.latest_completed_session()
         chain_quotes = self._directional_chain_quotes()
 
         by_underlying: dict[str, list[Cycle]] = {}
@@ -4154,6 +4665,7 @@ class Dashboard:
         untracked_by_cycle = self._untracked_shares_by_cycle()
         broker_share_costs = self._broker_share_costs_by_symbol()
         exit_chains = self._cc_exit_chains(current_prices, untracked_by_cycle)
+        resistance_by_ticker = self._profit_target_resistance(untracked_by_cycle)
         cc_exit_fees = self._cc_exit_fee_model()
         # One stamp for the whole build: every wheel's CC TO EXIT, and every
         # table that copies it, reports the same calculation time.
@@ -4164,7 +4676,7 @@ class Dashboard:
                 self.transactions,
                 through,
                 name=self._company_names.get(cycle.underlying),
-                dividend_row_ids=dividend_row_ids,
+                dividend_allocations=dividend_allocations.get(cycle.cycle_id, ()),
                 dividends=dividends.get(cycle.cycle_id, 0.0),
                 current_price=current_prices.get(cycle.underlying),
                 also_tickers=former_of.get(cycle.underlying, frozenset()),
@@ -4173,9 +4685,11 @@ class Dashboard:
                 untracked_shares=untracked_by_cycle.get(cycle.cycle_id, 0.0),
                 untracked_cost_per_share=self._untracked_cost_per_share(cycle, broker_share_costs),
                 exit_chain=exit_chains.get(cycle.cycle_id),
+                resistance=resistance_by_ticker.get(cycle.underlying),
                 calculated_at=cc_exit_calculated_at,
                 cc_exit_fees=cc_exit_fees,
             )
+            | open_option_mark_status(cycle, option_marks, latest_session)
             for cycle in ordered_cycles
         ]
 
@@ -4204,6 +4718,7 @@ class Dashboard:
             wheel["directional"] = _build_directional_card(
                 cycle,
                 through,
+                today=date.today(),
                 current_price=current_prices.get(cycle.underlying),
                 option_mark_prices=option_mark_prices,
                 chain_quotes=chain_quotes,
@@ -4226,7 +4741,9 @@ class Dashboard:
         soonest-expiry first, so the most urgent row leads the banner.
         """
         through = self.last_date or date.today()
-        dividends = dividends_by_cycle(self.all_cycles, self.transactions)
+        dividends = dividends_by_cycle(
+            self.all_cycles, self.transactions, self._dividend_history(), self._untracked_shares_by_cycle()
+        )
         hedges: list[dict[str, Any]] = []
         for cycle in self.all_cycles:
             spread_leg_ids: set[str] = set()
@@ -4251,6 +4768,7 @@ class Dashboard:
                         cycle,
                         _merge_same_contract_legs(groups[key]),
                         through,
+                        today=date.today(),
                         name=self._company_names.get(cycle.underlying),
                         current_price=current_prices.get(cycle.underlying),
                         dividends=dividends.get(cycle.cycle_id, 0.0),
@@ -4282,7 +4800,7 @@ class Dashboard:
         soonest-first within the group.
         """
         through = self.last_date or date.today()
-        wheel_breakeven = {w["cycle_id"]: w.get("break_even_price") for w in wheels}
+        wheel_breakeven = {w["cycle_id"]: w.get("wheel_breakeven_price") for w in wheels}
         wheel_target = {w["cycle_id"]: w for w in wheels}
         rows: list[dict[str, Any]] = []
         for cycle in self.all_cycles:
@@ -4301,16 +4819,14 @@ class Dashboard:
                         cycle,
                         leg,
                         through,
+                        today=date.today(),
                         name=self._company_names.get(cycle.underlying),
                         last_close=current_prices.get(cycle.underlying),
                         prev_close=prev_closes.get(cycle.underlying),
                         cost_basis=cost_basis,
                         wheel_breakeven=wheel_breakeven.get(cycle.cycle_id),
                         wheel_phase=wheel_target.get(cycle.cycle_id, {}).get("wheel_phase"),
-                        profit_target=wheel_target.get(cycle.cycle_id, {}).get("profit_target"),
-                        profit_target_explanation=wheel_target.get(cycle.cycle_id, {}).get(
-                            "profit_target_explanation"
-                        ),
+                        profit_target_fields=_profit_target_fields(wheel_target.get(cycle.cycle_id)),
                         cc_exit_fields=_cc_exit_fields(wheel_target.get(cycle.cycle_id)),
                     )
                 )
@@ -4351,7 +4867,7 @@ class Dashboard:
         self,
         open_positions: Sequence[dict[str, Any]],
         wheels: Sequence[dict[str, Any]],
-        through: date,
+        today: date,
     ) -> dict[str, Any]:
         """Next earnings date for every ticker that currently has an open option
         leg or held shares, plus a short "reports within 7 days" list for the
@@ -4379,7 +4895,7 @@ class Dashboard:
             earn = (fundamentals.get(ticker) or {}).get("earnings_date")
             if not earn:
                 continue
-            days = (earn - through).days
+            days = (earn - today).days
             if days < 0:
                 continue  # a stale date the fetch hasn't refreshed yet
             expiries = sorted(legs_by_ticker.get(ticker, []))
@@ -4412,7 +4928,7 @@ class Dashboard:
         Trade Log `shares_untracked` enrichment (build()); `{}` when there's
         no Positions snapshot to read at all.
         """
-        if not self._net_worth.get("available"):
+        if not (getattr(self, "_net_worth", None) or {}).get("available"):
             return {}
         totals: dict[str, float] = {}
         for row in self._net_worth.get("positions", []):
@@ -4504,24 +5020,63 @@ class Dashboard:
         return untracked
 
     def _option_mark_prices(self) -> dict[str, float]:
-        """``{occ_symbol: Last price}`` for every OPTION row across the
-        latest Positions snapshot of each account, straight off the broker's
-        own export -- the only options-quote feed this project has. Feeds
-        ``mark_to_market_pl`` (see ``_trade_log_entry``/``cycle_metrics``),
-        which uses it to price each still-open leg at what it would actually
-        cost to close today instead of assuming it expires worthless.
-        ``{}`` when there's no Positions snapshot to read at all; a leg whose
-        symbol isn't a key here (snapshot predates it, or was never
-        downloaded) falls back to that expiry valuation, leg by leg.
+        """``{occ_symbol: last price per share}`` used to mark every
+        still-open option leg to market (``option_open_pl``, and through it
+        ``mark_to_market_pl`` on every surface -- see ``_trade_log_entry`` /
+        ``cycle_metrics`` / ``portfolio_metrics``).
+
+        Two sources, both the contract's last traded price (the valuation the
+        broker's own Positions file uses):
+
+        * the latest Positions snapshot of each account, as of that file;
+        * the live option chain (``_option_chains``) for every open leg whose
+          expiration hasn't passed, as of each contract's own last trade.
+
+        Per contract the newer price wins (``newest_option_marks``). The
+        snapshot alone used to be the only source, so a leg opened after the
+        newest Positions download had no mark and was valued as if it would
+        expire worthless -- e.g. a covered call sold last week counted its
+        whole premium as already earned. A leg neither source prices still
+        falls back to that expiry valuation, flagged by
+        ``option_open_pl_marked`` = False ("est." in the UI).
         """
-        if not self.snapshots:
-            return {}
-        prices: dict[str, float] = {}
-        for snapshot in latest_snapshot_per_account(self.snapshots).values():
-            for row in snapshot.rows:
-                if row.kind == OPTION and row.occ_symbol and row.last_price is not None:
-                    prices[row.occ_symbol] = row.last_price
-        return prices
+        return {occ: price for occ, (price, _) in self._option_marks().items()}
+
+    def _option_marks(self) -> dict[str, tuple[float, date | None]]:
+        """``_option_mark_prices`` with each price's as-of date kept."""
+        snapshot_marks = [
+            (row.occ_symbol, row.last_price, snapshot.as_of.date() if snapshot.as_of else None)
+            for snapshot in (latest_snapshot_per_account(self.snapshots).values() if self.snapshots else ())
+            for row in snapshot.rows
+            if row.kind == OPTION and row.occ_symbol and row.last_price is not None
+        ]
+        return newest_option_marks(snapshot_marks, self._live_option_last_prices())
+
+    def _live_option_last_prices(self) -> list[tuple[str, float, date | None]]:
+        """``(occ_symbol, last price, last trade date)`` off the live option
+        chain for every still-open leg not yet past its expiration. A failed
+        fetch, a strike missing from the chain, or a contract with no trade
+        yields no entry (that leg keeps whatever the snapshot has), never an
+        invented price; fetch failures join ``_price_warnings`` once each."""
+        today = date.today()
+        open_legs = [
+            leg for cycle in self.all_cycles for leg in cycle.legs if leg.is_open and leg.expiry >= today
+        ]
+        if not open_legs:
+            return []
+        chains = self._option_chains({(leg.underlying, leg.expiry) for leg in open_legs})
+        for _, warning in chains.values():
+            if warning and warning not in self._price_warnings:
+                self._price_warnings.append(warning)
+        marks: list[tuple[str, float, date | None]] = []
+        for leg in open_legs:
+            snapshot, _ = chains.get((leg.underlying, leg.expiry), (None, None))
+            contract = snapshot.contract(leg.strike, leg.right) if snapshot is not None else None
+            if contract is None or contract.last_price is None:
+                continue
+            traded = contract.last_trade_date.date() if contract.last_trade_date else None
+            marks.append((leg.occ_symbol, contract.last_price, traded))
+        return marks
 
     def _option_chains(
         self, pairs: set[tuple[str, date]]
@@ -4708,6 +5263,24 @@ class Dashboard:
             )
         return out
 
+    def _profit_target_resistance(
+        self, untracked_by_cycle: dict[str, float]
+    ) -> dict[str, profittarget.Resistance]:
+        """``{ticker: Resistance}`` for every ticker with shares held, calls
+        written or not: Profit Target covers the whole position, unlike CC TO
+        EXIT, which only looks at tickers with uncovered shares."""
+        held = {
+            cycle.underlying
+            for cycle in self.all_cycles
+            if sum(lot.remaining for lot in cycle.share_lots) + untracked_by_cycle.get(cycle.cycle_id, 0.0) > 1e-9
+            and cycle.underlying not in marketdata.STABLE_NAV_FUNDS
+        }
+        if not held:
+            return {}
+        bars = self._daily_bars(sorted(held))
+        today = date.today()
+        return {ticker: profittarget.nearest_resistance(bars.get(ticker, []), today) for ticker in held}
+
     def _daily_bars(self, tickers: Sequence[str]) -> dict[str, list[marketdata.PricePoint]]:
         """Daily OHLCV history per ticker -- the same cache/memo first, then
         thread-pool fetch ``_price_stats`` documents, but asking for daily
@@ -4721,15 +5294,32 @@ class Dashboard:
                 misses.append(ticker)
                 continue
             points, warns = local
-            self._price_warnings.extend(warns)
+            self._price_warnings.extend(w for w in warns if w not in self._price_warnings)
             out[ticker] = points
         if misses:
             with ThreadPoolExecutor(max_workers=min(8, len(misses))) as pool:
                 fetched = pool.map(lambda t: marketdata.get_price_series(t, require_ranges=True), misses)
                 for ticker, (points, warns) in zip(misses, fetched):
-                    self._price_warnings.extend(warns)
+                    self._price_warnings.extend(w for w in warns if w not in self._price_warnings)
                     out[ticker] = points
         return out
+
+    def _build_support_risk(self, prices: dict[str, float | None]) -> dict[str, dict[str, Any]]:
+        """``{TICKER: payload}``: the support holding-risk warning for every
+        ticker with a last price (``wheel/supportrisk.py``), from the same
+        daily history the CSP TO ENTER support reads. Never raises: a ticker
+        without enough history simply carries no warning."""
+        priced = sorted(t for t, price in prices.items() if t and price is not None and price > 0)
+        if not priced:
+            return {}
+        today = date.today()
+        bars = self._daily_bars(priced)
+        return {
+            ticker: supportrisk.support_risk_payload(
+                supportrisk.calculate_support_risk(bars.get(ticker, []), today)
+            )
+            for ticker in priced
+        }
 
     def _build_csp_to_enter(self, prices: dict[str, float | None]) -> dict[str, dict[str, Any]]:
         """``{TICKER: payload}``: the canonical CSP TO ENTER for each ticker
@@ -5126,7 +5716,7 @@ class Dashboard:
                     ),
                     "cost_basis_per_share": cost_basis,
                     "breakeven": wheel.get("break_even_per_share"),
-                    "wheel_breakeven": wheel.get("break_even_price"),
+                    "wheel_breakeven": wheel.get("wheel_breakeven_price"),
                     "last_close": last_close,
                     **_cc_exit_fields(wheel),
                     "unrealized_pl": gain,
@@ -5221,8 +5811,7 @@ class Dashboard:
                     "underlying": w["underlying"],
                     "name": w.get("name"),
                     "wheel_phase": w.get("wheel_phase"),
-                    "profit_target": w.get("profit_target"),
-                    "profit_target_explanation": w.get("profit_target_explanation"),
+                    **_profit_target_fields(w),
                     **_cc_exit_fields(w),
                     "last_close": last_close,
                     "shares_held": w.get("shares_held"),
@@ -5258,9 +5847,13 @@ class Dashboard:
             self._cc_candidates = None
             self._csp_candidates = None
             self._csp_to_enter = None
+            self._support_risk = None
             self._cycle_metrics_cache = {}
         if self._wheel_return is None:
-            self._wheel_return = self._build_wheel_return(current_prices)
+            index_prices, _, _ = self._live_quotes(BENCHMARK_TICKERS, time.monotonic())
+            self._wheel_return = self._build_wheel_return(
+                current_prices, option_mark_prices=self._option_mark_prices(), index_prices=index_prices
+            )
         if self._trade_log is None:
             self._trade_log = self._build_trade_log(current_prices)
         if self._open_hedges is None:
@@ -5281,6 +5874,7 @@ class Dashboard:
             entry_prices = {row["underlying"]: row.get("last_close") for row in self._csp_candidates or []}
             entry_prices.update(current_prices)
             self._csp_to_enter = self._build_csp_to_enter(entry_prices)
+            self._support_risk = self._build_support_risk(entry_prices)
         self._price_marked_at = self._price_cache_at
         return current_prices
 
@@ -5295,7 +5889,64 @@ class Dashboard:
             "csp_candidates": self._csp_candidates,
             "csp_candidate_history": aggregate_csp_history((self._trade_log or {}).get("wheels", [])),
             "csp_to_enter": self._csp_to_enter or {},
+            "support_risk": self._support_risk or {},
         }
+
+    def _open_option_pl_by_book(self, cycles: Sequence[Cycle]) -> dict[str, float]:
+        """Open option P/L split into the wheel / spread / hedge books, each
+        leg marked exactly as ``option_open_pl`` marks it, so the books add
+        up to the portfolio's open option P/L."""
+        marks = self._option_mark_prices()
+        totals = dict.fromkeys(OPTION_BOOK_NAMES, 0.0)
+        for cycle in cycles:
+            for book, figures in option_books(cycle, marks).items():
+                totals[book] += figures["open_pl"]
+        return totals
+
+    def _pnl_history(
+        self,
+        cycles: Sequence[Cycle],
+        transactions: Sequence[Transaction],
+        through: date,
+        filters: Filters,
+        portfolio: PortfolioMetrics,
+    ) -> dict[str, Any]:
+        """The Cumulative Wheel P/L chart's realized and mark-to-market
+        series (``wheel/pnlhistory.py``) for the same cycles, dividends and
+        portfolio figures this build reports. Today's point is left off a
+        view cropped to an end date before the account's last transaction:
+        today's prices don't belong on a deliberately historical slice."""
+        tickers = sorted(
+            {lot.underlying for cycle in cycles for lot in cycle.share_lots if lot.basis_per_share is not None}
+        )
+        allocations = dividend_allocations_by_cycle(
+            cycles, transactions, self._dividend_history(), self._untracked_shares_by_cycle()
+        )
+        historical_crop = filters.end is not None and self.last_date is not None and filters.end < self.last_date
+        today = None
+        if not historical_crop:
+            today = pnlhistory.TodayValuation(
+                valuation_date=date.today(),
+                mark_to_market_pl=_money(portfolio.mark_to_market_pl),
+                option_realized_pl=portfolio.option_realized_pl,
+                stock_realized_pl=portfolio.stock_realized_pl,
+                dividends_received=portfolio.dividends_received,
+                stock_unrealized_pl=portfolio.stock_unrealized_pl,
+                option_open_pl=portfolio.option_open_pl,
+                option_open_pl_marked=portfolio.option_open_pl_marked,
+                option_open_pl_by_book=self._open_option_pl_by_book(cycles),
+            )
+        return pnlhistory.pnl_history(
+            cycles,
+            self._daily_bars(tickers) if tickers else {},
+            through,
+            dividend_payments=[
+                (allocation.row.event_date, allocation.amount)
+                for cycle_allocations in allocations.values()
+                for allocation in cycle_allocations
+            ],
+            today=today,
+        )
 
     def build(self, filters: Filters | None = None) -> dict[str, Any]:
         filters = filters or Filters()
@@ -5354,7 +6005,7 @@ class Dashboard:
         # strictly before it and is left alone.
         #
         # Kept as a separate variable (not a `through` reassignment) so P&L
-        # figures -- days_span and everything annualized against it -- stay
+        # figures -- open days and everything annualized against it -- stay
         # anchored to real trading activity, not inflated by trade-free days
         # that exist only because an export happened to be downloaded.
         capital_through = through
@@ -5369,9 +6020,11 @@ class Dashboard:
         # not `capital_cycles`, so a filtered-out ticker's dividends and
         # unrealized gains don't leak into the figures on screen.
         current_prices = self._refresh_price_marked()
-        dividends = dividends_by_cycle(cycles, transactions)
+        dividends = dividends_by_cycle(
+            cycles, transactions, self._dividend_history(), self._untracked_shares_by_cycle()
+        )
         earnings_in_view = self._build_earnings_in_view(
-            self._open_positions or [], (self._trade_log or {}).get("wheels", []), through
+            self._open_positions or [], (self._trade_log or {}).get("wheels", []), date.today()
         )
         # {ticker: next-earnings ISO date} for every ticker with an open leg or
         # held shares -- the calendar does its own per-leg "before this expiry"
@@ -5465,6 +6118,7 @@ class Dashboard:
             self._open_positions or [], _earn_before_expiry
         )
 
+        option_mark_prices = self._option_mark_prices()
         portfolio = portfolio_metrics(
             cycles,
             through,
@@ -5473,7 +6127,7 @@ class Dashboard:
             current_prices=current_prices,
             dividends_by_cycle=dividends,
             capital_through=capital_through,
-            option_mark_prices=self._option_mark_prices(),
+            option_mark_prices=option_mark_prices,
         )
         capital = portfolio_capital_series(capital_cycles, capital_through, since)
         # "Right now," not "since": uses capital_cycles directly (uncropped by
@@ -5521,6 +6175,7 @@ class Dashboard:
             "win_rate_pct": portfolio.win_rate_pct,
             "roll_rate_pct": portfolio.roll_rate_pct,
             "mark_to_market_pl": _money(portfolio.mark_to_market_pl),
+            "option_books": _money_books(portfolio.option_books),
         }
         dashboard_insights = portfolio_insights(
             portfolio_payload,
@@ -5562,7 +6217,10 @@ class Dashboard:
                 ],
                 "engine_warnings": engine.warnings,
                 "unmatched_closes": engine.unmatched_closes,
-                "market_data_warnings": self._price_warnings,
+                "market_data_warnings": [
+                    *dict.fromkeys(self._price_warnings),
+                    *self._unpriced_share_warnings(current_prices),
+                ],
                 "filters": {
                     "tickers": filters.tickers,
                     "start": _iso(filters.start),
@@ -5578,7 +6236,7 @@ class Dashboard:
                     through,
                     current_price=current_prices.get(cycle.underlying),
                     dividends=dividends.get(cycle.cycle_id, 0.0),
-                    metrics_cache=self._cycle_metrics_cache,
+                    option_mark_prices=option_mark_prices,
                 )
                 for cycle in cycles
             ],
@@ -5591,6 +6249,7 @@ class Dashboard:
                     since=since,
                     current_prices=current_prices,
                     dividends_by_cycle=dividends,
+                    option_mark_prices=option_mark_prices,
                 )
             ],
             "capital_series": [
@@ -5598,14 +6257,18 @@ class Dashboard:
                 for point in capital
             ],
             "pnl_series": realized_pl_series(cycles),
+            # Cumulative Wheel P/L chart: realized vs mark-to-market by date.
+            "pnl_history": self._pnl_history(cycles, transactions, through, filters, portfolio),
             # Wheel-only realized P/L series, and the weekly PPD track built from
             # it. PPD's numerator is wheel-only (matches portfolio.profit_per_day
             # after the is_wheel split); its denominator spans every cycle, so
             # the last cum_ppd point equals the Performance tile exactly.
-            "pnl_series_wheel": realized_pl_series([c for c in cycles if c.is_wheel]),
+            # Wheel-book option cash only: the PPD numerator, so the chart's last
+            # point equals the headline (wheel_option_realized_pl) exactly.
+            "pnl_series_wheel": realized_pl_series([c for c in cycles if c.is_wheel], books={WHEEL_BOOK}),
             "ppd_series": weekly_ppd_series(
-                realized_pl_series([c for c in cycles if c.is_wheel]),
-                min((cycle.start_date for cycle in cycles), default=through),
+                realized_pl_series([c for c in cycles if c.is_wheel], books={WHEEL_BOOK}),
+                day_intervals_from_iso(portfolio.wheel_open_intervals),
                 through,
             ),
             "cash_flow": cash_flow,
@@ -5616,6 +6279,7 @@ class Dashboard:
             ),
             "net_worth": self._net_worth,
             "benchmark": self._benchmark,
+            "account_return": self._build_account_return(filters.start, filters.end),
             "wheel_return": self._wheel_return,
             "trade_log": self._trade_log,
             "open_hedges": self._open_hedges,
@@ -5629,6 +6293,7 @@ class Dashboard:
             # losing account's history instead of only the winners' rows.
             "csp_candidate_history": aggregate_csp_history((self._trade_log or {}).get("wheels", [])),
             "csp_to_enter": self._csp_to_enter or {},
+            "support_risk": self._support_risk or {},
             "earnings_in_view": earnings_in_view,
             "assignment_risk": assignment_risk,
             "expiration_calendar": expiration_calendar,

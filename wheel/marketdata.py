@@ -331,17 +331,46 @@ def _sessions_elapsed(last_day: date, today: date) -> int:
     return sessions
 
 
-# 4pm is used as a same-day proxy for "the regular session has closed" --
-# this machine's local clock, not a real US/Eastern lookup (the project is
-# stdlib-only and Windows has no bundled IANA tz database for zoneinfo), so
-# it only holds when the box is on US Eastern time, which is already an
-# existing assumption throughout this module (Yahoo's bar dates are compared
-# against ``date.today()`` with no timezone conversion at all).
-_MARKET_CLOSE_LOCAL_HOUR = 16
+# The regular session closes at 4pm US/Eastern. Session checks run on
+# Eastern wall time (``_eastern_now``), never this machine's local clock: on
+# a Pacific-time box "4pm local" is three hours after the close, and a
+# 12:28pm Pacific fetch (3:28pm Eastern, still trading) was saved as that
+# day's close and never refetched (AVAV Dec 18 2026: $136.695 cached, $137.33
+# real close).
+_MARKET_CLOSE_EASTERN_HOUR = 16
+
+# US/Eastern offsets. The project is stdlib-only and Windows ships no IANA
+# tz database for zoneinfo, so the US daylight-saving rule (since 2007:
+# 2am local on the second Sunday of March to 2am local on the first Sunday
+# of November) is applied directly.
+_EASTERN_STANDARD_OFFSET = timedelta(hours=-5)
+_EASTERN_DAYLIGHT_OFFSET = timedelta(hours=-4)
+
+
+def _nth_sunday(year: int, month: int, n: int) -> date:
+    first = date(year, month, 1)
+    return first + timedelta(days=(6 - first.weekday()) % 7 + 7 * (n - 1))
+
+
+def _to_eastern(moment: datetime) -> datetime:
+    """``moment`` (timezone-aware) as naive US/Eastern wall time."""
+    utc = moment.astimezone(timezone.utc).replace(tzinfo=None)
+    year = utc.year
+    # Both switches happen at 2am local: 7am UTC in March (from EST), 6am
+    # UTC in November (from EDT).
+    dst_start = datetime.combine(_nth_sunday(year, 3, 2), datetime.min.time()) + timedelta(hours=7)
+    dst_end = datetime.combine(_nth_sunday(year, 11, 1), datetime.min.time()) + timedelta(hours=6)
+    offset = _EASTERN_DAYLIGHT_OFFSET if dst_start <= utc < dst_end else _EASTERN_STANDARD_OFFSET
+    return utc + offset
+
+
+def _eastern_now() -> datetime:
+    return _to_eastern(datetime.now(timezone.utc))
 
 
 def _most_recent_session_day(now: datetime) -> date:
-    """The last regular session whose close should be treated as final by ``now``.
+    """The last regular session whose close should be treated as final by
+    ``now``, naive US/Eastern wall time (see ``_eastern_now``).
 
     Before the session-aware fix, staleness was checked against the raw
     calendar date: a dashboard opened mid-session would fetch once, cache
@@ -355,11 +384,43 @@ def _most_recent_session_day(now: datetime) -> date:
     once more and that becomes the new, correct, final entry.
     """
     day = now.date()
-    if now.hour < _MARKET_CLOSE_LOCAL_HOUR:
+    if now.hour < _MARKET_CLOSE_EASTERN_HOUR:
         day -= timedelta(days=1)
     while day.weekday() >= 5:
         day -= timedelta(days=1)
     return day
+
+
+def latest_completed_session(now: datetime | None = None) -> date:
+    """The newest regular session whose close is final by ``now`` (naive
+    US/Eastern wall time; default: the current time in New York) -- the same
+    rule the daily-price cache uses, so a quote is judged stale against the
+    same calendar everywhere."""
+    return _most_recent_session_day(now or _eastern_now())
+
+
+def latest_price_day(now: datetime | None = None) -> date:
+    """The session a live quote taken at ``now`` belongs to: today once the
+    market has opened, otherwise the last completed session."""
+    now = now or _eastern_now()
+    if now.weekday() < 5 and (now.hour, now.minute) >= (9, 30):
+        return now.date()
+    return latest_completed_session(now)
+
+
+def _cache_ends_mid_session(points: Sequence["PricePoint"], cache_path: str) -> bool:
+    """Whether the cache's last bar was written before that day's close, so
+    it holds an intraday price rather than the close. The file's write time
+    is the only record of when the bar was fetched (the CSV has no column for
+    it); a cache that can't be dated is taken as final, as it always was."""
+    if not points:
+        return False
+    try:
+        written = _to_eastern(datetime.fromtimestamp(os.path.getmtime(cache_path), tz=timezone.utc))
+    except OSError:
+        return False
+    close = datetime.combine(points[-1].day, datetime.min.time()) + timedelta(hours=_MARKET_CLOSE_EASTERN_HOUR)
+    return written < close
 
 
 def get_price_series(
@@ -367,7 +428,7 @@ def get_price_series(
     *,
     fetch: Callable[[], str] | None = None,
     cache_path: str | None = None,
-    max_age_days: int = 1,
+    max_age_days: int = 0,
     force_refresh: bool = False,
     local_only: bool = False,
     require_ranges: bool = False,
@@ -391,7 +452,10 @@ def get_price_series(
 
     1. If ``force_refresh`` is set, or no cache exists, or more than
        ``max_age_days`` regular market sessions (weekdays) have closed since
-       the cache's last point, try ``fetch()``. On success the parsed series
+       the cache's last point, try ``fetch()``. The default 0 fetches each
+       session's close once it has posted; the old default of 1 left the
+       latest close missing until the next session also closed, so a chart
+       row on that day silently used the close before it. On success the parsed series
        is cached and returned with no warning.
     2. If the fetch was skipped (cache already fresh), the cache is returned
        as-is, no warning.
@@ -414,7 +478,7 @@ def get_price_series(
     memoable = fetch is None and cache_path is None and not force_refresh
     path = cache_path or _default_cache_path(ticker)
     fetch = fetch or (lambda: fetch_yahoo_chart(yahoo_chart_url(ticker)))
-    session_day = _most_recent_session_day(datetime.now())
+    session_day = _most_recent_session_day(_eastern_now())
 
     if memoable:
         memo = _SERIES_MEMO.get(path)
@@ -427,6 +491,9 @@ def get_price_series(
         or not cached
         or _sessions_elapsed(cached[-1].day, session_day) > max_age_days
         or (require_ranges and not _has_daily_ranges(cached))
+        # A bar fetched while its session was still trading is an intraday
+        # price, not the close: refetch it once that session has closed.
+        or (cached[-1].day <= session_day and _cache_ends_mid_session(cached, path))
     )
     if not stale:
         if memoable:
@@ -462,6 +529,41 @@ def price_on_or_before(points: Sequence[PricePoint], day: date) -> PricePoint | 
     if index < 0:
         return None
     return points[index]
+
+
+# Money-market funds whose share price is fixed at $1.00. Yahoo serves only
+# about the last month of daily closes for them (its firstTradeDate moves
+# forward with time), so older dates have no fetched price at all.
+#
+# A fund belongs here only when both hold:
+#   1. It is a government money-market fund, which SEC Rule 2a-7 lets keep a
+#      stable $1.00 net asset value. Being tagged MONEYMARKET by Yahoo is not
+#      enough: some institutional money-market funds have a floating price.
+#   2. The loaded data agrees: every share trade in the broker history was
+#      filled at $1.00 (Dec 2026: SPAXX 56 of 56, FDRXX 8 of 8, both |Amount| /
+#      Quantity and the Price column) and so was every close Yahoo returned.
+# Never add a ticker just to clear a missing-price warning.
+STABLE_NAV_FUNDS: dict[str, float] = {
+    "SPAXX": 1.00,  # Fidelity Government Money Market Fund
+    "FDRXX": 1.00,  # Fidelity Government Cash Reserves
+}
+
+# Fund share prices are published to four decimals ($1.0000).
+_NAV_DECIMALS = 4
+
+
+def stable_nav(ticker: str, points: Sequence[PricePoint]) -> float | None:
+    """The fixed share price of a :data:`STABLE_NAV_FUNDS` fund, for a date
+    no fetched close covers; None for every other ticker.
+
+    ``points`` are the fund's fetched closes. If any of them is not the fixed
+    price, the fund's price has moved and the rule no longer holds, so this
+    returns None and the date stays unpriced rather than assumed.
+    """
+    nav = STABLE_NAV_FUNDS.get(ticker.strip().upper())
+    if nav is None or any(round(point.close, _NAV_DECIMALS) != nav for point in points):
+        return None
+    return nav
 
 
 # --------------------------------------------------------------------------
@@ -807,6 +909,127 @@ def _fundamentals_stale(entry: Fundamentals | None, today: date, max_age_days: i
     if entry.earnings_date is None and entry.kind == "common" and age >= 3:
         return True
     return False
+
+
+_DIVIDEND_HISTORY_CACHE_PATH = os.path.join(_DATA_DIR, "dividend_history_cache.json")
+
+
+@dataclass(frozen=True)
+class DividendEvent:
+    """One dividend as Yahoo lists it: the ex-dividend date (shares held at
+    the close of the day before it are paid) and the cash per share."""
+
+    ex_date: date
+    per_share: float
+
+
+def dividend_history_url(ticker: str, *, period2: int | None = None) -> str:
+    """Yahoo's chart endpoint asking only for dividend events, full history.
+    Monthly bars keep the response small; each dividend event still carries
+    its own exact ex-date."""
+    end = period2 if period2 is not None else int(time.time())
+    return (
+        "https://query1.finance.yahoo.com/v8/finance/chart/"
+        f"{yahoo_symbol(ticker)}?period1=0&period2={end}&interval=1mo&events=div"
+    )
+
+
+def parse_yahoo_dividends(text: str) -> list[DividendEvent]:
+    """``chart.result[0].events.dividends`` -> ascending DividendEvents. A
+    ticker that never paid a dividend has no ``events`` block: that is an
+    empty list, not an error. A response with no parseable ``chart.result``
+    raises MarketDataError. The event's ``date`` is the ex-date (09:30
+    US/Eastern, so its UTC date is the trading day)."""
+    try:
+        result = json.loads(text)["chart"]["result"][0]
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
+        raise MarketDataError(f"unrecognized Yahoo Finance dividend response: {error}") from error
+    raw = ((result or {}).get("events") or {}).get("dividends") or {}
+    events = []
+    for entry in raw.values() if isinstance(raw, dict) else ():
+        ex_date = _epoch_to_date(entry.get("date")) if isinstance(entry, dict) else None
+        amount = entry.get("amount") if isinstance(entry, dict) else None
+        if ex_date is not None and isinstance(amount, (int, float)) and amount > 0:
+            events.append(DividendEvent(ex_date=ex_date, per_share=float(amount)))
+    return sorted(events, key=lambda event: event.ex_date)
+
+
+def _load_dividend_history_cache(path: str) -> tuple[dict[str, tuple[date, list[DividendEvent]]], str | None]:
+    raw, warning = _load_json_cache(path)
+    out: dict[str, tuple[date, list[DividendEvent]]] = {}
+    for ticker, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        as_of = _parse_date(str(entry.get("as_of", "")))
+        if as_of is None:
+            continue
+        events = []
+        for item in entry.get("events") or []:
+            if isinstance(item, list) and len(item) == 2:
+                ex_date = _parse_date(str(item[0]))
+                if ex_date is not None and isinstance(item[1], (int, float)):
+                    events.append(DividendEvent(ex_date=ex_date, per_share=float(item[1])))
+        out[ticker.upper()] = (as_of, sorted(events, key=lambda event: event.ex_date))
+    return out, warning
+
+
+def get_dividend_history(
+    tickers: Sequence[str],
+    *,
+    fetch: Callable[[str], str] | None = None,
+    cache_path: str | None = None,
+    max_age_days: int = 7,
+    today: date | None = None,
+) -> tuple[dict[str, list[DividendEvent]], list[str]]:
+    """``({TICKER: dividend events}, warnings)``, from the local cache
+    (``data/dividend_history_cache.json``) when it is under ``max_age_days``
+    old, otherwise fetched from Yahoo, one request per ticker in parallel.
+    Never raises: a failed fetch keeps any cached entry (with a warning), and
+    a ticker with neither is simply absent, so its dividends are not split.
+    ``fetch`` (ticker -> JSON text) and ``cache_path`` are injectable for tests.
+    """
+    path = cache_path or _DIVIDEND_HISTORY_CACHE_PATH
+    fetch = fetch or (lambda ticker: fetch_yahoo_chart(dividend_history_url(ticker)))
+    today = today or date.today()
+    wanted = sorted({t.upper() for t in tickers if t})
+
+    with _JSON_CACHE_LOCK:
+        cache, load_warning = _load_dividend_history_cache(path)
+    warnings: list[str] = [load_warning] if load_warning else []
+    stale = [t for t in wanted if t not in cache or (today - cache[t][0]).days >= max_age_days]
+
+    def _fetch_one(ticker: str) -> tuple[str, list[DividendEvent] | None, str | None]:
+        try:
+            return ticker, parse_yahoo_dividends(fetch(ticker)), None
+        except MarketDataError as error:
+            return ticker, None, f"could not fetch dividend history for {ticker}: {error}"
+
+    fresh: dict[str, tuple[date, list[DividendEvent]]] = {}
+    if stale:
+        with ThreadPoolExecutor(max_workers=min(8, len(stale))) as pool:
+            for ticker, events, warning in pool.map(_fetch_one, stale):
+                if warning is not None:
+                    warnings.append(warning)
+                else:
+                    fresh[ticker] = (today, events or [])
+    if fresh:
+        with _JSON_CACHE_LOCK:
+            latest, _ = _load_dividend_history_cache(path)
+            latest.update(fresh)
+            save_warning = _save_json_cache(
+                {
+                    ticker: {
+                        "as_of": as_of.isoformat(),
+                        "events": [[event.ex_date.isoformat(), event.per_share] for event in events],
+                    }
+                    for ticker, (as_of, events) in sorted(latest.items())
+                },
+                path,
+            )
+        if save_warning:
+            warnings.append(save_warning)
+        cache.update(fresh)
+    return {t: list(cache[t][1]) for t in wanted if t in cache}, warnings
 
 
 _OPTION_EXPIRATIONS_CACHE_PATH = os.path.join(_DATA_DIR, "option_expirations_cache.json")

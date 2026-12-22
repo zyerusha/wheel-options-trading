@@ -22,7 +22,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.test_hosted_mode import HostedModeTestCase  # noqa: E402 - the real-server harness
-from wheel.api import _profit_target_explanation  # noqa: E402
+from wheel import profittarget  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC = os.path.join(ROOT, "wheel", "static")
@@ -50,12 +50,12 @@ WHEEL_OPTION_PL = "\n".join(
 TOTAL_POSITION_ROI = "\n".join(
     [
         "Annualized Total Position ROI =",
-        "  (Option P/L + Stock realized P/L + Stock unrealized P/L + Dividends)",
+        "  (Option P/L realized + Open options + Stock realized P/L + Stock unrealized P/L + Dividends)",
         "  ÷ Total initial collateral × (365 ÷ Days)",
-        "  Excludes open long-option (hedge) P/L.",
-        "= ($83,490.39 + $23,652.75 + -$16,749.39 + $3,013.01) ÷ $1,116,871 × (365 ÷ 292)",
-        "= 8.36% × 1.25",
-        "= 10.4%",
+        "  Counts open options at today's price, hedges included.",
+        "= ($83,490.39 + $1,200.00 + $23,652.75 + -$16,749.39 + $3,013.01) ÷ $1,116,871 × (365 ÷ 292)",
+        "= 8.47% × 1.25",
+        "= 10.6%",
     ]
 )
 NET_PL_WITH_BLANK = "\n".join(
@@ -166,6 +166,13 @@ WORD_RE = re.compile(r"[A-Za-z][A-Za-z'/-]{2,}")
 
 
 @unittest.skipIf(sync_playwright is None, "Playwright is not installed")
+def _profit_target_text(cost_basis, breakeven, wheel_breakeven):
+    return profittarget.calculate_profit_target(
+        holding_shares=True, cost_basis=cost_basis, breakeven=breakeven, wheel_breakeven=wheel_breakeven,
+        resistance=profittarget.Resistance(), current_price=50.0, profit_now=1.0,
+    ).explanation
+
+
 class TipLayoutTestCase(unittest.TestCase):
     """One headless browser for the module, a fresh page per test class."""
 
@@ -234,7 +241,7 @@ class TestCalculationStructure(TipLayoutTestCase):
         self.assertNotIn("+ -", rendered)
         # In a substitution line the double sign is rewritten as the same arithmetic.
         steps = [s["text"] for s in self.calc(TOTAL_POSITION_ROI)["steps"]]
-        self.assertEqual(steps[0], "($83,490.39 + $23,652.75 - $16,749.39 + $3,013.01) ÷ $1,116,871 × (365 ÷ 292)")
+        self.assertEqual(steps[0], "($83,490.39 + $1,200.00 + $23,652.75 - $16,749.39 + $3,013.01) ÷ $1,116,871 × (365 ÷ 292)")
         self.assertNotIn("+ -", self.render(TOTAL_POSITION_ROI)["text"])
 
     def test_subtracted_terms_are_marked_less_with_their_value_unchanged(self):
@@ -250,25 +257,25 @@ class TestCalculationStructure(TipLayoutTestCase):
         self.assertEqual(
             calc["formula"],
             [
-                "(Option P/L + Stock realized P/L + Stock unrealized P/L + Dividends)",
+                "(Option P/L realized + Open options + Stock realized P/L + Stock unrealized P/L + Dividends)",
                 "÷ Total initial collateral × (365 ÷ Days)",
             ],
         )
-        self.assertEqual([s["text"] for s in calc["steps"]][1:], ["8.36% × 1.25"])
-        self.assertEqual(calc["result"], "10.4%")
-        self.assertEqual(calc["notes"][0]["text"], "Excludes open long-option (hedge) P/L.")
+        self.assertEqual([s["text"] for s in calc["steps"]][1:], ["8.47% × 1.25"])
+        self.assertEqual(calc["result"], "10.6%")
+        self.assertEqual(calc["notes"][0]["text"], "Counts open options at today's price, hedges included.")
         self.assertIsNone(calc["terms"])
 
     def test_the_result_belongs_to_the_named_metric_not_an_inner_input(self):
-        # Built by the backend from real inputs; "Floor" is an input of Profit
+        # Built by the backend from real inputs; "Highest" is an input of Profit
         # Target, so the final figure must be Profit Target's.
-        text = _profit_target_explanation(44.90, 46.00, 44.90, 43.23, 43.23)
+        text = _profit_target_text(44.90, 43.23, 43.23)
         calc = self.calc(text)
         self.assertEqual(calc["name"], "Profit Target")
-        self.assertEqual(calc["steps"][0]["name"], "Floor")
+        self.assertEqual(calc["steps"][0]["name"], "Highest")
         self.assertEqual(calc["steps"][0]["text"], "max($44.90, $43.23, $43.23) = $44.90")
         self.assertEqual(calc["result"], "$46.00")
-        self.assertEqual(self.parse(text)["sections"][1], [{"type": "note", "text": "Fixed; doesn't move with the share price."}])
+        self.assertIn("Minimum exit", str(self.parse(text)["sections"][1]))
 
     def test_a_blank_line_before_the_substitution_stays_one_calculation(self):
         sections = self.parse(NET_PL_WITH_BLANK)["sections"]
@@ -352,7 +359,7 @@ class TestTextStructure(TipLayoutTestCase):
 
 class TestPresentationOnly(TipLayoutTestCase):
     def test_every_figure_and_word_in_the_source_reaches_the_reader(self):
-        for text in REPRESENTATIVE + [_profit_target_explanation(738.0, 753.0, 738.0, None, 710.63)]:
+        for text in REPRESENTATIVE + [_profit_target_text(738.0, None, 710.63)]:
             with self.subTest(text=text.splitlines()[0]):
                 rendered = self.render(text)["text"]
                 for number in NUMBER_RE.findall(text):
@@ -373,7 +380,7 @@ class TestPresentationOnly(TipLayoutTestCase):
             }""",
             TOTAL_POSITION_ROI,
         )
-        self.assertEqual(visible, [["Excludes open long-option (hedge) P/L.", True]])
+        self.assertEqual(visible, [["Counts open options at today's price, hedges included.", True]])
 
     def test_spec_tables_show_each_figure_with_its_bar(self):
         spec = {

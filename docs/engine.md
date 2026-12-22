@@ -6,7 +6,7 @@
 
 - **Cycle**: one campaign on one underlying. Opens on the first position, ends when the ticker is flat (no contracts, no shares). Rolls, scaled entries, assignments and later covered calls all stay inside it. No contract-to-contract chaining (real rolls change size).
 - **OptionLeg**: one option contract position (`side` SHORT/LONG, `strategy` CSP / COVERED_CALL / LONG_PUT / LONG_CALL, `closes`, `realized_pl`, `open_premium`).
-- **ShareLot**: shares with `basis_per_share` (raw tax basis). `PRE_HISTORY` lots (`basis_known=False`) stand in for shares bought before the export window; their stock P/L is reported as 0 and the cycle is warned.
+- **ShareLot**: shares with `basis_per_share` (raw tax basis: the buy row's `Amount` per share, commission and fees included; a sale's proceeds are likewise its `Amount` per share, so stock fees land in stock P&L exactly once). `PRE_HISTORY` lots (`basis_known=False`) stand in for shares bought before the export window; their stock P/L is reported as 0 and the cycle is warned. Every sale or call-away takes the oldest shares first (FIFO, Fidelity's default for stocks; `_dispose_shares`): no lot is preferred because its size matches the sale. Limitation: pre-history shares are only inferred when a sale exceeds the known shares, so a fractional pre-history remnant sold later is taken from the oldest known lot instead (QQQ's 0.194 shares in Nov 2025 moves $57 between realized and unrealized; the total is unchanged).
 - **Spread**: costing overlay pairing a short and long leg (see below). Never changes P/L.
 - **Roll**, **Assignment**: events recorded on the cycle.
 

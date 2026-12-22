@@ -645,15 +645,33 @@ class TestDualTrackReturns(unittest.TestCase):
         metrics = cycle_metrics(cycles[0], date(2025, 12, 1))  # no current_price
         self.assertIsNone(metrics.stock_unrealized_pl)
 
-    def test_long_leg_unrealized_pl_is_always_none(self):
-        """Explicit placeholder -- mark-to-market for an open long option is
-        out of scope; the field must never silently become a real number.
+    def test_total_position_roi_counts_open_options_short_and_long(self):
+        """Open options count at their mark. By hand: the short put sold for
+        $399.33 would cost $150 to close (+$249.33); the long put bought for
+        $200.65 is worth $50 (-$150.65).
         """
         cycles, _ = build_cycles(
-            [tx("2025-01-01", BTO, "-XYZ250601P100", 1, 10.00, -1000.0, row_id=1)]
+            [
+                tx("2025-11-17", STO, "-MU251219P230", -1, 4.00, 399.33, row_id=1),
+                tx("2025-11-18", BTO, "-MU260116P200", 1, 2.00, -200.65, row_id=2),
+            ]
         )
-        metrics = cycle_metrics(cycles[0], date(2025, 1, 31))
-        self.assertIsNone(metrics.long_leg_unrealized_pl)
+        marks = {leg.occ_symbol: price for leg, price in zip(cycles[0].legs, (1.50, 0.50))}
+        through = date(2025, 12, 1)
+        metrics = cycle_metrics(cycles[0], through, option_mark_prices=marks)
+        self.assertAlmostEqual(metrics.option_open_pl, 249.33 - 150.65, places=2)
+        expected = 100.0 * (249.33 - 150.65) / metrics.initial_collateral
+        self.assertAlmostEqual(metrics.total_position_roi_pct, expected, places=6)
+
+        portfolio = portfolio_metrics(cycles, through, option_mark_prices=marks)
+        self.assertAlmostEqual(portfolio.total_position_roi_pct, expected, places=6)
+        self.assertAlmostEqual(
+            portfolio.total_position_roi_pct,
+            100.0 * portfolio.mark_to_market_pl / portfolio.total_initial_collateral,
+            places=3,
+        )
+        (ticker,) = ticker_summary(cycles, through, option_mark_prices=marks)
+        self.assertAlmostEqual(ticker["total_position_roi_pct"], expected, places=6)
 
 
 class TestCapitalSeriesGaps(unittest.TestCase):
@@ -755,14 +773,14 @@ class TestReturnMath(unittest.TestCase):
         )
         metrics = cycle_metrics(cycles[0], date(2025, 9, 26))
 
-        self.assertEqual(metrics.days_active, 7)
+        self.assertEqual(metrics.days_active, 8)  # 19 - 26 Sep 2025, both ends counted
         self.assertAlmostEqual(metrics.net_realized_pl, 334.33, places=2)
         self.assertAlmostEqual(metrics.initial_collateral, 15000.0)
         self.assertAlmostEqual(metrics.peak_collateral, 15000.0)
         # ROI = 334.33 / 15000
         self.assertAlmostEqual(metrics.roi_pct, 2.2289, places=3)
-        # Wheel ROC, annualized = ROI x 365/7 (no stock in this cycle, so option P/L == net P/L)
-        self.assertAlmostEqual(metrics.annualized_wheel_roc_pct, 2.2289 * 365 / 7, places=2)
+        # Wheel ROC, annualized = ROI x 365/8 (no stock in this cycle, so option P/L == net P/L)
+        self.assertAlmostEqual(metrics.annualized_wheel_roc_pct, 2.2289 * 365 / 8, places=2)
 
     def test_average_capital_ignores_idle_days(self):
         """A cycle sitting flat between legs must not dilute its denominator."""
@@ -864,7 +882,7 @@ class TestReturnMath(unittest.TestCase):
         cycles, _ = build_cycles([tx("2025-09-19", STO, "-MU251226P150", -1, 3.35, 334.33)])
         metrics = cycle_metrics(cycles[0], date(2025, 10, 19))
         self.assertEqual(metrics.status, "ACTIVE")
-        self.assertEqual(metrics.days_active, 30)
+        self.assertEqual(metrics.days_active, 31)  # 19 Sep - 19 Oct 2025, both ends counted
         self.assertAlmostEqual(metrics.current_collateral, 15000.0)
         # Nothing is realized while the leg is still open.
         self.assertAlmostEqual(metrics.net_realized_pl, 0.0)
@@ -947,7 +965,9 @@ class TestPortfolioRollup(unittest.TestCase):
 
     def test_annualized_uses_portfolio_capital_not_averaged_percentages(self):
         result = portfolio_metrics(self.cycles, self.through)
-        expected = 100.0 * result.option_realized_pl / result.avg_capital * (365.0 / result.days_span)
+        # Both cycles are open 19 Sep - 26 Sep 2025 inclusive: 8 wheel-open days.
+        self.assertEqual(result.open_days, 8)
+        expected = 100.0 * result.option_realized_pl / result.avg_capital * (365.0 / result.open_days)
         self.assertAlmostEqual(result.annualized_wheel_roc_pct, expected, places=6)
 
     def test_ticker_summary_is_ranked_by_net_pl(self):
@@ -962,9 +982,10 @@ class TestPortfolioRollup(unittest.TestCase):
         """
         rows = ticker_summary(self.cycles, self.through)
         for row in rows:
-            self.assertIsNotNone(row["days_span"])
-            self.assertGreaterEqual(row["days_span"], 1)
-            expected = row["roi_on_avg_wheel_pct"] * (365.0 / row["days_span"])
+            if row["annualized_wheel_roc_pct"] is None:
+                continue  # no wheel ran for this ticker, so no ratio exists
+            self.assertGreaterEqual(row["open_days"], 1)
+            expected = row["roi_on_avg_wheel_pct"] * (365.0 / row["open_days"])
             self.assertAlmostEqual(row["annualized_wheel_roc_pct"], expected, places=6)
 
     def test_cumulative_series_ends_at_the_portfolio_total(self):
@@ -1019,6 +1040,8 @@ class TestActiveCapital(unittest.TestCase):
         self.assertAlmostEqual(result.avg_capital, 28000.0, places=2)
         self.assertAlmostEqual(result.avg_active_capital, 114000.0 / 9, places=2)
         self.assertLess(result.avg_active_capital, result.avg_capital)
+        # Wheel open 17 Nov - 25 Nov 2025 inclusive: 9 days.
+        self.assertEqual(result.open_days, 9)
 
         self.assertAlmostEqual(
             result.active_capital_deployed_now, 5000.0, places=2
@@ -1026,7 +1049,7 @@ class TestActiveCapital(unittest.TestCase):
         self.assertAlmostEqual(result.peak_active_capital, 28000.0, places=2)  # the pre-assignment stretch
 
         expected_active_roc = (
-            100.0 * result.option_realized_pl / result.avg_active_capital * (365.0 / result.days_span)
+            100.0 * result.option_realized_pl / result.avg_active_capital * (365.0 / result.open_days)
         )
         self.assertAlmostEqual(result.annualized_active_wheel_roc_pct, expected_active_roc, places=6)
         # Same numerator, smaller denominator -- the active figure must read
@@ -1163,7 +1186,7 @@ class TestWheelROC(unittest.TestCase):
     """
 
     def test_csp_only(self):
-        """$10,000 collateral, $300 CSP premium, 30 days -> ROC = 36.5%."""
+        """$10,000 collateral, $300 CSP premium, 31 open days -> ROC = 3.0% a month, 35.3% annualized."""
         cycles, _ = build_cycles(
             [
                 tx("2025-01-01", STO, "-XYZ250131P100", -1, 3.00, 300.0, row_id=1),
@@ -1171,14 +1194,14 @@ class TestWheelROC(unittest.TestCase):
             ]
         )
         metrics = cycle_metrics(cycles[0], date(2025, 1, 31))
-        self.assertEqual(metrics.days_active, 30)
+        self.assertEqual(metrics.days_active, 31)  # 1 - 31 Jan 2025, both ends counted
         self.assertAlmostEqual(metrics.avg_collateral, 10000.0)
         self.assertAlmostEqual(metrics.option_realized_pl, 300.0, places=2)
-        self.assertAlmostEqual(metrics.annualized_wheel_roc_pct, 36.5, places=1)
+        self.assertAlmostEqual(metrics.annualized_wheel_roc_pct, 100.0 * 300.0 / 10000.0 * 365.0 / 31.0, places=6)
 
     def test_csp_plus_covered_call_accrues_both_premiums_on_flat_capital(self):
         """30d CSP ($300) -> assignment -> 60d covered call ($300), $10,000 the
-        whole way through. Wheel ROC = (300 + 300) / 10,000 * 365 / 90, with no
+        whole way through. Wheel ROC = (300 + 300) / 10,000 * 365 / 91, with no
         stock price movement anywhere in this fixture.
         """
         cycles, _ = build_cycles(
@@ -1191,11 +1214,11 @@ class TestWheelROC(unittest.TestCase):
         )
         through = date(2025, 4, 1)
         metrics = cycle_metrics(cycles[0], through)
-        self.assertEqual(metrics.days_active, 90)
+        self.assertEqual(metrics.days_active, 91)  # 1 Jan - 1 Apr 2025, both ends counted
         self.assertAlmostEqual(metrics.avg_collateral, 10000.0)
         self.assertAlmostEqual(metrics.option_realized_pl, 600.0, places=2)
         self.assertAlmostEqual(metrics.stock_realized_pl, 0.0)  # shares never sold
-        expected = 100.0 * 600.0 / 10000.0 * (365.0 / 90.0)
+        expected = 100.0 * 600.0 / 10000.0 * (365.0 / 91.0)
         self.assertAlmostEqual(metrics.annualized_wheel_roc_pct, expected, places=6)
 
     def _assigned_and_called_away(self, put_strike: float, call_strike: float):
@@ -1302,8 +1325,10 @@ class TestWheelROC(unittest.TestCase):
         # The two stock legs move opposite directions; net_realized_pl reflects
         # that offset while option_realized_pl -- and the ROC built on it -- does not.
         self.assertNotAlmostEqual(result.net_realized_pl, result.option_realized_pl, places=2)
+        # Both cycles are open 17 Nov - 28 Nov 2025 inclusive: 12 wheel-open days.
+        self.assertEqual(result.open_days, 12)
         expected_roc = (
-            100.0 * result.option_realized_pl / result.avg_capital * (365.0 / result.days_span)
+            100.0 * result.option_realized_pl / result.avg_capital * (365.0 / result.open_days)
         )
         self.assertAlmostEqual(result.annualized_wheel_roc_pct, expected_roc, places=6)
 
@@ -1507,7 +1532,8 @@ class TestNonWheelExclusion(unittest.TestCase):
         self.assertIsNone(result.annualized_wheel_roc_pct)
         self.assertIsNone(result.roi_on_avg_wheel_pct)
         self.assertIsNone(result.win_rate_pct)
-        self.assertAlmostEqual(result.profit_per_day, 0.0)
+        # No wheel cycle was ever open, so there is no wheel day to divide by.
+        self.assertIsNone(result.profit_per_day)
         self.assertAlmostEqual(result.net_realized_pl, -398.02, places=2)
 
 
@@ -1634,8 +1660,9 @@ class TestHedgePL(unittest.TestCase):
 
     def test_credit_spread_closes_for_a_profit(self):
         """Short leg (CSP) sold for $300, long leg (LONG_PUT) bought for $100,
-        both expire worthless -- net spread P/L +$200, split $300 wheel-core /
-        -$100 hedge, but summed the same either way.
+        both expire worthless -- net spread P/L +$200. Both legs are paired into
+        one Spread, so the whole +$200 is spread P&L: none of it is wheel
+        premium and none of it is hedge P&L.
         """
         cycles, _ = build_cycles(
             [
@@ -1646,8 +1673,11 @@ class TestHedgePL(unittest.TestCase):
             ]
         )
         metrics = cycle_metrics(cycles[0], date(2025, 2, 1))
-        self.assertAlmostEqual(metrics.wheel_core_realized_pl, 300.0, places=2)
-        self.assertAlmostEqual(metrics.hedge_realized_pl, -100.0, places=2)
+        self.assertAlmostEqual(metrics.wheel_core_realized_pl, 0.0, places=2)
+        self.assertAlmostEqual(metrics.hedge_realized_pl, 0.0, places=2)
+        self.assertAlmostEqual(metrics.spread_realized_pl, 200.0, places=2)  # 300 - 100
+        self.assertAlmostEqual(metrics.option_books["spread"]["premium_sold"], 300.0, places=2)
+        self.assertAlmostEqual(metrics.option_books["wheel"]["premium_sold"], 0.0, places=2)
         self.assertAlmostEqual(metrics.option_realized_pl, 200.0, places=2)
 
     def test_credit_spread_closes_for_a_loss(self):
@@ -1663,8 +1693,9 @@ class TestHedgePL(unittest.TestCase):
             ]
         )
         metrics = cycle_metrics(cycles[0], date(2025, 1, 20))
-        self.assertAlmostEqual(metrics.wheel_core_realized_pl, -200.0, places=2)  # 500 - 700
-        self.assertAlmostEqual(metrics.hedge_realized_pl, -200.0, places=2)  # 100 - 300
+        self.assertAlmostEqual(metrics.spread_realized_pl, -400.0, places=2)  # (500 - 700) + (100 - 300)
+        self.assertAlmostEqual(metrics.wheel_core_realized_pl, 0.0, places=2)
+        self.assertAlmostEqual(metrics.hedge_realized_pl, 0.0, places=2)
         self.assertAlmostEqual(metrics.option_realized_pl, -400.0, places=2)
 
     def test_multiple_protective_puts_accumulate(self):
@@ -1711,9 +1742,10 @@ class TestHedgePL(unittest.TestCase):
         metrics = cycle_metrics(cycles[0], date(2025, 3, 1))
         # The anchor leg never closes, so it contributes $0 to realized P/L --
         # only capital and leg counts, not this sum.
-        self.assertAlmostEqual(metrics.wheel_core_realized_pl, 450.0, places=2)  # 250 + 200
-        self.assertAlmostEqual(metrics.hedge_realized_pl, -350.0, places=2)  # -100 + -250
-        self.assertAlmostEqual(metrics.option_realized_pl, 100.0, places=2)  # 150 + -50
+        self.assertAlmostEqual(metrics.spread_realized_pl, 100.0, places=2)  # 150 + -50
+        self.assertAlmostEqual(metrics.wheel_core_realized_pl, 0.0, places=2)  # only the open anchor
+        self.assertAlmostEqual(metrics.hedge_realized_pl, 0.0, places=2)
+        self.assertAlmostEqual(metrics.option_realized_pl, 100.0, places=2)
 
     def test_open_protective_put_excluded_from_realized_roc(self):
         """An open hedge contributes nothing to realized P/L -- its cost only
@@ -1738,8 +1770,9 @@ class TestHedgePL(unittest.TestCase):
         self.assertAlmostEqual(points[0].total, 1000.0)
 
     def test_csp_plus_protective_put_plus_covered_call(self):
-        """+$400 CSP, -$300 hedge, +$500 covered call -> $600 total, $900 of
-        it wheel-core and -$300 of it hedge.
+        """+$400 CSP, -$300 long put, +$500 covered call -> $600 total. The
+        long put opened the same day as the CSP on the same expiry, so the
+        engine pairs the two into a Spread: +$100 spread P&L, +$500 wheel.
 
         An anchor leg that never closes keeps all three in one cycle (see
         ``test_multiple_protective_puts_accumulate``) -- it contributes $0 to
@@ -1757,8 +1790,9 @@ class TestHedgePL(unittest.TestCase):
             ]
         )
         metrics = cycle_metrics(cycles[0], date(2025, 3, 5))
-        self.assertAlmostEqual(metrics.wheel_core_realized_pl, 900.0, places=2)
-        self.assertAlmostEqual(metrics.hedge_realized_pl, -300.0, places=2)
+        self.assertAlmostEqual(metrics.wheel_core_realized_pl, 500.0, places=2)
+        self.assertAlmostEqual(metrics.spread_realized_pl, 100.0, places=2)  # 400 - 300
+        self.assertAlmostEqual(metrics.hedge_realized_pl, 0.0, places=2)
         self.assertAlmostEqual(metrics.option_realized_pl, 600.0, places=2)
 
     def test_end_to_end_csp_put_spread_and_cc_matches_worked_example(self):
@@ -1812,8 +1846,9 @@ class TestHedgePL(unittest.TestCase):
         metrics = cycle_metrics(cycles[0], date(2025, 1, 15))
         short_leg_pl = 300.0 - 100.0  # 200
         long_leg_pl = -100.0 + 20.0  # -80
-        self.assertAlmostEqual(metrics.wheel_core_realized_pl, short_leg_pl, places=2)
-        self.assertAlmostEqual(metrics.hedge_realized_pl, long_leg_pl, places=2)
+        self.assertAlmostEqual(metrics.spread_realized_pl, short_leg_pl + long_leg_pl, places=2)
+        self.assertAlmostEqual(metrics.wheel_core_realized_pl, 0.0, places=2)
+        self.assertAlmostEqual(metrics.hedge_realized_pl, 0.0, places=2)
         self.assertAlmostEqual(metrics.option_realized_pl, short_leg_pl + long_leg_pl, places=2)
         # Not the sum of the raw cash flows counted independently (300 - 100 -
         # 100 + 20 double-counted some other way, or the opening/closing legs
@@ -2031,7 +2066,11 @@ class TestWheelCashFlowEvents(unittest.TestCase):
         events = wheel_cash_flow_events(cycles)
         self.assertEqual(events, [(date(2025, 1, 1), 10000.0, "XYZ CSP open")])
         # Still committed -- shows up in terminal value, not as a withdrawal.
-        self.assertAlmostEqual(wheel_terminal_value(cycles, date(2025, 1, 15), {}), 10000.0)
+        # With no option price the whole $300 premium counts, as in mark-to-market.
+        self.assertAlmostEqual(wheel_terminal_value(cycles, date(2025, 1, 15), {}), 10300.0)
+        # Priced at $1.00 it costs $100 to close: 10,000 + 300 - 100.
+        marks = {cycles[0].legs[0].occ_symbol: 1.00}
+        self.assertAlmostEqual(wheel_terminal_value(cycles, date(2025, 1, 15), {}, marks), 10200.0)
 
     def test_full_round_trip_loses_no_premium_across_the_assignment(self):
         """The regression this test exists for: an earlier version of

@@ -17,7 +17,7 @@
 |---|---|
 | `folders` | `{folder: account number}`; filters that folder to that account's Positions rows from any file, others dropped with a warning |
 | `ignore` | hide accounts by number or exact `Account name` (case-insensitive) |
-| `opening_balances` | `{folder: {date, balance}}`; used **only** as an extra early flow for the benchmark comparison |
+| `opening_balances` | `{folder: {date, balance}}` or a list of them; the earliest is an extra early flow for the benchmark comparison, and any of them can be the starting or ending value of the whole-account return for a selected date range |
 
 UI state (selected account, range, filters, theme, settings) lives in `data/config.json` via `wheel/ui_config.py`, not here.
 
