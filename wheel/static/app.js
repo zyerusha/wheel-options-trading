@@ -10220,7 +10220,6 @@ function renderCcCandidates() {
     }
     tr.appendChild(qtyCell);
 
-    tr.appendChild(el('td', { class: 'num' }, money(row.breakeven, { cents: true })));
     tr.appendChild(el('td', { class: 'num' }, money(row.wheel_breakeven, { cents: true })));
     tr.appendChild(lastPriceCell(row));
     tr.appendChild(el('td', { class: 'num' }, money(row.cost_basis_per_share, { cents: true })));
