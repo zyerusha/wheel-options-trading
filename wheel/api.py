@@ -1677,14 +1677,16 @@ def _break_even_history(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     first date the wheel held a whole share onward.
 
     Reads only the ledger's own ``running_break_even`` column (already pinned
-    to the wheel's ``break_even_price`` on its last share-holding row), so
+    to the Wheel Breakeven on its last share-holding row), so
     the chart can never disagree with the table or the summary. A date's
     ``break_even`` is the value after its LAST row: several fills on one day
     make one step, not several points with the same date label. Each fill
     keeps its own before/after break-even and cash flow under
     ``transactions`` so the tooltip can still show what each one did.
     ``break_even`` is None for a date that ended holding under a whole share
-    (the line breaks there)."""
+    (the line breaks there). Earlier steps are cash-flow figures, since a past
+    date's open options cannot be valued; the last share-holding step is the
+    Wheel Breakeven, the same number the summary shows."""
     first_date = next((row["date"] for row in rows if row.get("running_break_even") is not None), None)
     if first_date is None:
         return []
@@ -2230,13 +2232,13 @@ def _trade_log_entry(
     # earlier rows untouched -- they are the historical progression, and the
     # summary's dash is only about the present.
     if last_break_even_idx is not None and break_even_shares > 1e-9:
-        rows[last_break_even_idx]["running_break_even"] = _money(break_even_price)
+        rows[last_break_even_idx]["running_break_even"] = _money(wheel_breakeven_price)
         rows[last_break_even_idx]["running_minimum_exit"] = target.minimum_exit
         rows[last_break_even_idx]["running_cost_basis"] = _money(cost_basis)
 
     dollars_to_break_even = (
-        break_even_shares * (break_even_price - current_price)
-        if break_even_price is not None and current_price is not None
+        break_even_shares * (wheel_breakeven_price - current_price)
+        if wheel_breakeven_price is not None and current_price is not None
         else None
     )
     # The same gaps per share and for the whole position, for the Break-even
@@ -2244,8 +2246,8 @@ def _trade_log_entry(
     # totals use the shares break_even_price is spread over, so
     # per-share gap x break_even_shares == the total (before cent rounding).
     break_even_gap_per_share = (
-        break_even_price - current_price
-        if break_even_price is not None and current_price is not None
+        wheel_breakeven_price - current_price
+        if wheel_breakeven_price is not None and current_price is not None
         else None
     )
     profit_target_gap_per_share = (

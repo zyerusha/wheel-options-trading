@@ -90,10 +90,16 @@ class BreakEvenHistoryInvariants:
             # Every ledger row of the day is listed, in ledger order.
             self.assertEqual([t["type"] for t in point["transactions"]], [r["type"] for r in day_rows])
             self.assertEqual([t["sequence"] for t in point["transactions"]], list(range(1, len(day_rows) + 1)))
-            # The day's value is its last row's running break-even (same column
-            # as the table) -- never the Profit Target.
-            self.assertEqual(point["break_even"], day_rows[-1]["running_break_even"])
-            self.assertEqual(point["break_even"], point["transactions"][-1]["break_even_after"])
+            if point is history[-1]:
+                # The line ends on today's Wheel breakeven, the number the table
+                # and summary show (see _break_even_history). Its transactions
+                # keep their cash-flow before/after figures.
+                self.assertEqual(point["break_even"], wheel["wheel_breakeven_price"])
+            else:
+                # Earlier days: the value is the last row's running break-even
+                # (same column as the table) -- never the Profit Target.
+                self.assertEqual(point["break_even"], day_rows[-1]["running_break_even"])
+                self.assertEqual(point["break_even"], point["transactions"][-1]["break_even_after"])
             self.assertAlmostEqual(point["net_cash_flow"], sum(r["net_cash_flow"] or 0.0 for r in day_rows), places=2)
             # Each fill starts where the one before it ended.
             for earlier, later in zip(point["transactions"], point["transactions"][1:]):

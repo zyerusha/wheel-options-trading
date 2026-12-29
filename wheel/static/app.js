@@ -1999,6 +1999,16 @@ function drawCapital(points, netWorth) {
 // -- no second ring needed to bracket them. `estimate: true` means the dollar
 // figure is a strike-based stand-in, drawn faded. `synthetic` components (Cash,
 // Unrealized) come from the Positions snapshot, not `wheel_state`.
+// Breakeven tooltip wording lives here once; every table, chart and card uses it.
+const WHEEL_BREAKEVEN_TIP = [
+  'Wheel breakeven: the higher of two prices. The app uses this one everywhere.',
+  'Price 1: the cash-flow breakeven, which counts each open call as money you keep.',
+  'Price 2: the breakeven if you buy each open call back today.',
+  'Example: 100 shares cost $10,000. Earlier calls brought in $500, and the open call brought in $200.',
+  'Price 1 = ($10,000 - $700) / 100 = $93.00, the same figure as the cash-flow breakeven.',
+  'If you buy the open call back today for $350, that is a $150 loss, so Price 2 = ($10,000 - $500 + $150) / 100 = $96.50.',
+  'The higher price is the Wheel breakeven. Above it, the wheel is profitable whether the calls expire or you buy them back.',
+];
 const WHEEL_STATE_PHASE_META = {
   puts: { label: 'Cash-Secured Puts', varName: '--series-1' },
   holding: { label: 'Holding Shares', varName: '--series-2' },
@@ -5309,7 +5319,7 @@ function renderCycles(cycles) {
             ? 'Buy & hold: shares only, no call ever written (a covered call would make it a wheel)'
             : 'Directional: long options only, no CSP, CC, shares, or assignment',
           '',
-          'Counts toward every total; Wheel ROC / PPD / Net Option Yield show as a dash.',
+          'Counts toward every total.',
         ])
       );
       statusCell.appendChild(tag);
@@ -9366,8 +9376,8 @@ function stepTradeLog(delta) {
   renderTradeLog();
 }
 
-function tradeLogCell(label, value, { help, card, foot, tone, extra } = {}) {
-  const cell = el('div', { class: 'tl-cell' });
+function tradeLogCell(label, value, { help, card, foot, tone, extra, prominent } = {}) {
+  const cell = el('div', { class: 'tl-cell' + (prominent ? ' prominent' : '') });
   cell.appendChild(el('div', { class: 'tl-label' }, label));
   // An array value stacks each part on its own line (e.g. a date range), so a
   // long value never wraps mid-token across two lines. `tone` ('pos'|'neg')
@@ -9503,10 +9513,7 @@ const OPEN_POS_HEAD_HELP = {
     'CC rows share the Profit Target colors.',
   ]),
   breakeven: formula(['This contract alone.']),
-  wheel_breakeven: formula([
-    'Whole cycle: the price where the wheel nets $0.',
-    'At or above it, the wheel is profitable.',
-  ]),
+  wheel_breakeven: formula(WHEEL_BREAKEVEN_TIP),
   expiration: formula(['⚠ marks a contract under 8 days from expiry.']),
   moneyness_pct: formula([
     'Strike vs. last close.',
@@ -9583,7 +9590,7 @@ function wheelBreakevenMath(row) {
   if (row.wheel_breakeven == null) return [];
   const fmt = (n) => money(n, { cents: true });
   return [
-    'Share price where the whole wheel nets $0.',
+    ...WHEEL_BREAKEVEN_TIP,
     `= ${fmt(row.wheel_breakeven)}`,
   ];
 }
@@ -9720,8 +9727,7 @@ function openPositionRow(row, isGroupStart, groupSize) {
       wheelBeLines.length
         ? wheelBeLines
         : [
-            'The whole wheel: cost of shares still held, less everything banked',
-            '(premium, realized P/L, dividends). A dash with no shares held.',
+            ...WHEEL_BREAKEVEN_TIP,
           ]
     )
   );
@@ -10882,7 +10888,7 @@ function minimumExitFormulaLines(row, entry, fmt) {
   const inputs = [
     ['cost basis', row.running_cost_basis],
     ['breakeven', row.running_lot_break_even],
-    ['wheel breakeven', row.running_break_even],
+    ['breakeven after this trade', row.running_break_even],
   ].filter(([, value]) => typeof value === 'number');
   const [winner, floorValue] = inputs.reduce((best, item) => (item[1] > best[1] ? item : best), inputs[0]);
   return [
@@ -10963,7 +10969,7 @@ function drawTradeLogBreakeven(entry) {
   const cur = typeof entry.current_price === 'number' ? entry.current_price : null;
   const target = typeof entry.profit_target === 'number' ? entry.profit_target : null;
   const lastPoint = history[history.length - 1];
-  const latestBe = typeof entry.break_even_price === 'number' ? entry.break_even_price : null;
+  const latestBe = typeof entry.wheel_breakeven_price === 'number' ? entry.wheel_breakeven_price : null;
   const priceLabel = (v) => (v < 0 ? '-$' : '$') + Math.abs(v).toFixed(2);
   // A breakeven only exists while a whole share is held.
   const beLabel = (v) => (typeof v === 'number' ? priceLabel(v) : 'No shares held');
@@ -10972,7 +10978,7 @@ function drawTradeLogBreakeven(entry) {
   // The readout is about today's position, so a wheel holding no shares
   // (closed, or between share lots) shows the history alone.
   if (summary) {
-    summary.hidden = typeof entry.break_even_price !== 'number';
+    summary.hidden = typeof entry.wheel_breakeven_price !== 'number';
     if (!summary.hidden) renderBreakevenSummary(summary, entry, priceLabel);
   }
 
@@ -11300,24 +11306,12 @@ function renderBreakevenSummary(host, entry, priceLabel) {
   const below = hasGap && beGap > 0;
 
   host.appendChild(
-    tradeLogCell('Cash-flow breakeven now', per(entry.break_even_price), {
-      foot: 'The blue line\u2019s last step',
-      help: formula([
-        'Cash-flow breakeven = the share price at which selling every share',
-        '  leaves this whole wheel at $0 if every open option expires worthless,',
-        '  counting all premium, share cost, sales and dividends so far.',
-        'The blue line uses this one definition at every date.',
-      ]),
-    })
-  );
-  host.appendChild(
     tradeLogCell('Wheel breakeven now', per(entry.wheel_breakeven_price), {
-      foot: 'Not plotted',
+      foot: 'The line\u2019s last step',
       help:
         typeof entry.wheel_breakeven_price === 'number'
           ? formula([
-              'Share price where the whole wheel nets to $0.',
-              'At or above it, the wheel is profitable.',
+              ...WHEEL_BREAKEVEN_TIP,
             ])
           : undefined,
     })
@@ -11328,13 +11322,13 @@ function renderBreakevenSummary(host, entry, priceLabel) {
     })
   );
   host.appendChild(
-    tradeLogCell(!hasGap ? 'Gap to breakeven' : below ? 'Below breakeven by' : 'Above breakeven by', per(beGap), {
+    tradeLogCell(!hasGap ? 'Gap to Wheel breakeven' : below ? 'Below Wheel breakeven by' : 'Above Wheel breakeven by', per(beGap), {
       tone: typeof beGap === 'number' ? (below ? 'neg' : 'pos') : undefined,
       help:
         typeof beGap === 'number'
           ? formula([
-              'Gap per share = Breakeven - Share price now',
-              `= ${priceLabel(entry.break_even_price)} - ${priceLabel(entry.current_price)}`,
+              'Gap per share = Wheel breakeven - Share price now',
+              `= ${priceLabel(entry.wheel_breakeven_price)} - ${priceLabel(entry.current_price)}`,
               `= ${priceLabel(beGap)}`,
             ])
           : undefined,
@@ -11349,9 +11343,9 @@ function renderBreakevenSummary(host, entry, priceLabel) {
       help:
         typeof entry.dollars_to_break_even === 'number'
           ? formula([
-              'Total = (Breakeven - Share price now) × shares',
-              '  Uses breakeven before rounding to the cent.',
-              `= (${priceLabel(entry.break_even_price)} - ${priceLabel(entry.current_price)}) × ${sharesText}`,
+              'Total = (Wheel breakeven - Share price now) × shares',
+              '  Uses the Wheel breakeven before rounding to the cent.',
+              `= (${priceLabel(entry.wheel_breakeven_price)} - ${priceLabel(entry.current_price)}) × ${sharesText}`,
               `= ${money(entry.dollars_to_break_even, { cents: true })}`,
             ])
           : undefined,
@@ -12764,6 +12758,44 @@ function renderDirectionalNote(entry) {
   }
 }
 
+/** One titled block of the Trade Log summary: a heading over its own tile grid. */
+function tlGroup(host, title) {
+  const group = el('div', { class: 'tl-group' });
+  group.appendChild(el('div', { class: 'tl-section' }, title));
+  host.appendChild(group);
+  return group;
+}
+
+/**
+ * Bar showing where the share price stands against a level (a breakeven or a
+ * target). The tick is the level, centre of the bar. The bar runs 20% below
+ * to 20% above the level; the dot is the share price and the coloured span
+ * runs from the level to the price. Red = below the level, green = at or
+ * above it. A price more than 20% away sits at the bar's end. Display only.
+ */
+const LEVEL_BAR_SPAN_PCT = 20;
+
+function priceLevelBar(price, level) {
+  if (typeof price !== 'number' || typeof level !== 'number' || level <= 0) return undefined;
+  const offset = Math.max(-1, Math.min(1, (price - level) / ((level * LEVEL_BAR_SPAN_PCT) / 100)));
+  const dotAt = 50 + offset * 50;
+  const atOrAbove = price >= level;
+  const track = el('div', { class: 'tl-bar' });
+  const span = el('div', { class: 'tl-bar-span ' + (atOrAbove ? 'pos' : 'neg') });
+  span.style.left = `${Math.min(50, dotAt)}%`;
+  span.style.width = `${Math.abs(dotAt - 50)}%`;
+  const tick = el('div', { class: 'tl-bar-level' });
+  const dot = el('div', { class: 'tl-bar-dot ' + (atOrAbove ? 'pos' : 'neg') });
+  dot.style.left = `${dotAt}%`;
+  track.append(span, tick, dot);
+  setFormula(track, formula([
+    `Share price ${'$' + price.toFixed(2)} against the ${'$' + level.toFixed(2)} level.`,
+    'Red = below the level. Green = at or above it.',
+    `The bar runs ${LEVEL_BAR_SPAN_PCT}% below to ${LEVEL_BAR_SPAN_PCT}% above the level.`,
+  ]));
+  return track;
+}
+
 function renderTradeLogSummary(entry) {
   const extraHost = $('tradelog-directional-extra');
 
@@ -12786,12 +12818,15 @@ function renderTradeLogSummary(entry) {
   host.classList.toggle('no-activity', entry.status === 'NO_ACTIVITY');
 
   const cents = (value) => money(value, { cents: true });
+  const asMoney = (v) => money(v, { cents: true });
   const perShare = (value) => (value === null || value === undefined ? '—' : '$' + value.toFixed(2));
+  const days1 = (value) => (value === null || value === undefined ? '—' : value.toFixed(1));
+  const wholeCount = (value) => (value === null || value === undefined ? '—' : value.toLocaleString('en-US'));
 
   // Wheel-return ratios are withheld for a non-wheel cycle -- show "n/a" with a
-  // pointer to the Kind cell rather than a bare dash.
+  // pointer to the Strategy cell rather than a bare dash.
   const notWheel = entry.is_wheel === false;
-  const kindLabel =
+  const strategyLabel =
     entry.kind === 'hold'
       ? 'Buy-and-hold (non-wheel)'
       : entry.kind === 'directional'
@@ -12801,8 +12836,18 @@ function renderTradeLogSummary(entry) {
     'Not a wheel, so wheel-return ratios do not apply.',
     'The P&L is still real.',
   ]);
+  const totalShares = (entry.shares_held || 0) + (entry.shares_untracked || 0);
 
-  host.appendChild(
+  // Five blocks, most important current-position facts first. Every figure is
+  // a backend field; this function only arranges and formats them.
+  const overview = tlGroup(host, 'Position overview');
+  const prices = tlGroup(host, 'Price levels and exit targets');
+  const financial = tlGroup(host, 'Financial performance');
+  const capital = tlGroup(host, 'Capital efficiency');
+  const stats = tlGroup(host, 'Trading statistics');
+
+  // ---- 1. Position overview ---------------------------------------------------
+  overview.appendChild(
     tradeLogCell('Ticker', entry.underlying + (entry.capital_estimated ? ' ~' : ''), {
       help: formula([
         'Underlying stock symbol for this wheel.',
@@ -12810,12 +12855,12 @@ function renderTradeLogSummary(entry) {
       ]),
     })
   );
-  host.appendChild(
+  overview.appendChild(
     tradeLogCell('Name', entry.name || '—', {
       help: formula(['Issuer name, best-effort from the broker description.']),
     })
   );
-  host.appendChild(
+  overview.appendChild(
     tradeLogCell('Status', statusLabel(entry.status), {
       help: formula([
         'ACTIVE: a contract or shares still open.',
@@ -12824,8 +12869,8 @@ function renderTradeLogSummary(entry) {
       ]),
     })
   );
-  host.appendChild(
-    tradeLogCell('Kind', kindLabel, {
+  overview.appendChild(
+    tradeLogCell('Strategy', strategyLabel, {
       help: formula(
         entry.kind === 'hold'
           ? [
@@ -12848,20 +12893,70 @@ function renderTradeLogSummary(entry) {
       ),
     })
   );
-  host.appendChild(
+  overview.appendChild(
     tradeLogCell('Entries', String(entry.transactions.length), {
       help: formula(['Number of transaction rows in the table below.']),
     })
   );
-  host.appendChild(
+  overview.appendChild(
     tradeLogCell('Date range', [entry.start_date, `→ ${entry.end_date || 'current'}`], {
-      foot: `${entry.days_active.toLocaleString('en-US')} day${entry.days_active === 1 ? '' : 's'}`,
       help: formula([
         "First trade → last trade, or 'current' while open. Both the first and last day count.",
       ]),
     })
   );
-  host.appendChild(
+  overview.appendChild(
+    tradeLogCell('Active days', wholeCount(entry.days_active), {
+      help: formula([
+        'Calendar days from the first trade to the last one.',
+        'Both the first and last day count.',
+      ]),
+    })
+  );
+  overview.appendChild(
+    tradeLogCell('Shares held', totalShares.toLocaleString('en-US'), {
+      help: formula(
+        entry.shares_untracked
+          ? [
+              'Shares you hold now: your latest broker positions file,',
+              'plus any trades in your history since it was downloaded.',
+              `${Math.round(entry.shares_held || 0).toLocaleString('en-US')} with a known cost + `,
+              `${Math.round(entry.shares_untracked).toLocaleString('en-US')} bought before your loaded history = ${Math.round(totalShares).toLocaleString('en-US')}.`,
+              entry.untracked_cost_per_share != null
+                ? `Those ${Math.round(entry.shares_untracked).toLocaleString('en-US')} use your broker's average cost of ${perShare(entry.untracked_cost_per_share)}.`
+                : 'Cost basis and breakeven count only the shares with a known cost.',
+            ]
+          : [
+              'Shares still held from assignment(s),',
+              'net of any sold or called away.',
+              '0 once the wheel is flat.',
+            ]
+      ),
+    })
+  );
+  overview.appendChild(
+    tradeLogCell('Open contracts', String(entry.open_contracts || 0), {
+      help: formula(['Short option contracts still open, summed across all legs.']),
+    })
+  );
+  overview.appendChild(
+    tradeLogCell('Covered calls', entry.wheel_phase === 'cc' ? 'Open' : 'None open', {
+      help: formula([
+        'Open while this wheel has covered calls sold against its shares.',
+        'Strike and exit figures for them are in the price section.',
+      ]),
+    })
+  );
+
+  // ---- 2. Price levels and exit targets ------------------------------------------
+  // Breakeven, minimum exit and profit target are the one set of figures every
+  // table and card shows; the cells copy the backend fields and never recompute.
+  prices.appendChild(
+    tradeLogCell('Share price now', perShare(entry.current_price), {
+      help: formula(['Latest share price, the one every figure on this card uses.']),
+    })
+  );
+  prices.appendChild(
     tradeLogCell('Cost basis / share', perShare(entry.cost_basis_per_share), {
       help: formula([
         'Avg purchase price of shares held (raw 1099-B basis).',
@@ -12870,28 +12965,11 @@ function renderTradeLogSummary(entry) {
               `${Math.round(entry.shares_untracked).toLocaleString('en-US')} pre-history shares use your broker's avg cost of ${perShare(entry.untracked_cost_per_share)}.`,
             ]
           : []),
-        'Dash: no shares held.',
         'Rounded to the cent; lot-level P&L math may differ by a few cents.',
       ]),
     })
   );
-  host.appendChild(
-    tradeLogCell('Cash-flow breakeven', perShare(entry.break_even_price), {
-      foot:
-        entry.current_price === null || entry.break_even_price === null
-          ? null
-          : `now ${perShare(entry.current_price)}, ${perShare(
-              Math.abs(entry.break_even_price - entry.current_price)
-            )} ${entry.current_price >= entry.break_even_price ? 'above' : 'to go'}`,
-      help: formula([
-        'Share price where the whole wheel nets to $0 if every open option',
-        '  expires worthless: cost of shares held, less every premium,',
-        '  fee, share sale and dividend so far.',
-        'Dash: no shares held.',
-      ]),
-    })
-  );
-  host.appendChild(
+  prices.appendChild(
     tradeLogCell('Wheel breakeven', perShare(entry.wheel_breakeven_price), {
       foot:
         entry.current_price == null || entry.wheel_breakeven_price == null
@@ -12905,12 +12983,27 @@ function renderTradeLogSummary(entry) {
         entry.wheel_breakeven_price == null
           ? null
           : formula([
-              'Share price where the whole wheel nets to $0.',
-              'At or above it, the wheel is profitable.',
+              ...WHEEL_BREAKEVEN_TIP,
               ...(entry.open_option_pl_marked === false
                 ? ['Estimate: an open option has no price, so it counts at its whole premium.']
                 : []),
             ]),
+      extra: priceLevelBar(entry.current_price, entry.wheel_breakeven_price),
+    })
+  );
+  prices.appendChild(
+    tradeLogCell('Minimum exit', perShare(entry.minimum_exit), {
+      foot:
+        entry.current_price == null || entry.minimum_exit == null
+          ? null
+          : `now ${perShare(entry.current_price)}, ${perShare(Math.abs(entry.minimum_exit - entry.current_price))} ${
+              entry.current_price >= entry.minimum_exit ? 'above' : 'to go'
+            }`,
+      help: formula([
+        'The lowest sale price that keeps the wheel profitable.',
+        'Highest of cost basis, breakeven and Wheel breakeven, plus 2%, rounded up to $0.50.',
+        'Resistance is not counted here.',
+      ]),
     })
   );
   // Mirrors the Wheel price targets table exactly: CC TO EXIT and Profit
@@ -12919,7 +13012,7 @@ function renderTradeLogSummary(entry) {
   // -- so the numbers here always match the table, never a separately-derived
   // figure.
   if (entry.wheel_phase === 'cc') {
-    host.appendChild(
+    prices.appendChild(
       tradeLogCell('Profit Target', perShare(entry.profit_target), {
         tone: profitTargetTone(entry) || undefined,
         foot:
@@ -12933,11 +13026,12 @@ function renderTradeLogSummary(entry) {
                 ...(entry.profit_target_next_step ? [entry.profit_target_next_step] : []),
               ],
         help: formula([entry.profit_target_explanation || 'Not enough data yet (no shares and no price).']),
+        extra: priceLevelBar(entry.current_price, entry.profit_target),
       })
     );
     if (entry.cc_to_exit_status && entry.cc_to_exit_status !== 'no_shares') {
       const detail = entry.cc_to_exit_detail || {};
-      host.appendChild(
+      prices.appendChild(
         tradeLogCell('CC TO EXIT', entry.cc_to_exit != null ? perShare(entry.cc_to_exit) : ccToExitText(entry), {
           tone: 'cc-target',
           // Same value and tooltip as every table's CC TO EXIT cell
@@ -12952,7 +13046,7 @@ function renderTradeLogSummary(entry) {
     }
   } else if (entry.wheel_phase === 'csp') {
     const cspEntry = cspToEnterFor(entry.underlying);
-    host.appendChild(
+    prices.appendChild(
       tradeLogCell(
         'CSP TO ENTER',
         cspEntry && cspEntry.recommended_strike != null ? perShare(cspEntry.recommended_strike) : cspToEnterText(cspEntry),
@@ -12970,76 +13064,12 @@ function renderTradeLogSummary(entry) {
       )
     );
   }
-  {
-    const totalShares = (entry.shares_held || 0) + (entry.shares_untracked || 0);
-    host.appendChild(
-      tradeLogCell('Shares held', totalShares.toLocaleString('en-US'), {
-        help: formula(
-          entry.shares_untracked
-            ? [
-                'Shares you hold now: your latest broker positions file,',
-                'plus any trades in your history since it was downloaded.',
-                `${Math.round(entry.shares_held || 0).toLocaleString('en-US')} with a known cost + `,
-                `${Math.round(entry.shares_untracked).toLocaleString('en-US')} bought before your loaded history = ${Math.round(totalShares).toLocaleString('en-US')}.`,
-                entry.untracked_cost_per_share != null
-                  ? `Those ${Math.round(entry.shares_untracked).toLocaleString('en-US')} use your broker's average cost of ${perShare(entry.untracked_cost_per_share)}.`
-                  : 'Cost basis and breakeven count only the shares with a known cost.',
-              ]
-            : [
-                'Shares still held from assignment(s),',
-                'net of any sold or called away.',
-                '0 once the wheel is flat.',
-              ]
-        ),
-      })
-    );
-  }
-  host.appendChild(
-    tradeLogCell('Open contracts', String(entry.open_contracts || 0), {
-      help: formula(['Short option contracts still open, summed across all legs.']),
-    })
-  );
-  host.appendChild(
-    tradeLogCell('Premium sold (after fees)', cents(entry.gross_premium_received), {
-      foot: entry.premium_sold_before_fees == null ? null : `${cents(entry.premium_sold_before_fees)} before fees`,
-      help: formula([
-        'Cash credited on every sell-to-open (STO), after its own commission and fees.',
-        `Before those fees: ${cents(entry.premium_sold_before_fees)}.`,
-        'Spreads included; not net of buy-backs.',
-      ]),
-    })
-  );
-  host.appendChild(
-    tradeLogCell('Dividends', cents(entry.dividends), {
-      help: formula(['Dividends received while this wheel held the stock.']),
-    })
-  );
-  host.appendChild(
-    tradeLogCell('Total fees & commissions', cents(entry.total_fees_commissions), {
-      help: formula([
-        'Every commission and fee this wheel paid: option trades, share buys and share sales.',
-        'The Fees cells below can differ by a cent: one broker order split over several rows',
-        '  shows each row\u2019s share of the fee rounded to the cent.',
-      ]),
-    })
-  );
-  host.appendChild(
-    tradeLogCell('Capital committed now', money(entry.capital_committed_now), {
-      foot:
-        entry.capital_committed_pct === null || entry.capital_committed_pct === undefined
-          ? null
-          : `${pct(entry.capital_committed_pct, 1)} of ${entry.capital_committed_pct_of}`,
-      help: formula([
-        'Collateral = Short puts (Strike × 100 × Contracts)',
-        '  + Cost basis of shares held',
-        '  + Strike × 100 per short call with untracked shares (~)',
-        '$0 once the wheel is flat.',
-      ]),
-    })
-  );
-  host.appendChild(
+
+  // ---- 3. Financial performance ------------------------------------------------
+  financial.appendChild(
     tradeLogCell('Realized P&L', cents(entry.net_realized_pl), {
       tone: entry.net_realized_pl >= 0 ? 'pos' : 'neg',
+      prominent: true,
       foot: `${cents(entry.option_realized_pl)} option · ${cents(entry.stock_realized_pl)} stock`,
       help: formula([
         'Realized P&L = Option P/L + Stock realized P/L (closed only)',
@@ -13053,7 +13083,6 @@ function renderTradeLogSummary(entry) {
   // realized stock P/L and dividends only appear when non-zero, so the
   // common case stays a plain 3-term line without losing reconciliation
   // on a wheel where they matter.
-  const asMoney = (v) => money(v, { cents: true });
   const mtmTerms = [
     [entry.option_realized_pl, 'realized options'],
     ...(entry.stock_realized_pl ? [[entry.stock_realized_pl, 'realized stock']] : []),
@@ -13061,10 +13090,10 @@ function renderTradeLogSummary(entry) {
     [entry.stock_unrealized_pl, 'shares'],
     [entry.open_option_pl, `open options${entry.open_option_pl_marked ? '' : ' (est.)'}`],
   ];
-  host.appendChild(
+  financial.appendChild(
     tradeLogCell('Mark-to-market P&L', entry.mark_to_market_pl === null ? '—' : asMoney(entry.mark_to_market_pl), {
-      tone:
-        entry.mark_to_market_pl === null ? null : entry.mark_to_market_pl >= 0 ? 'pos' : 'neg',
+      tone: entry.mark_to_market_pl === null ? null : entry.mark_to_market_pl >= 0 ? 'pos' : 'neg',
+      prominent: true,
       foot:
         entry.mark_to_market_pl === null
           ? 'no share price available'
@@ -13082,9 +13111,84 @@ function renderTradeLogSummary(entry) {
             ]),
     })
   );
+  financial.appendChild(
+    tradeLogCell('Premium sold (after fees)', cents(entry.gross_premium_received), {
+      foot: entry.premium_sold_before_fees == null ? null : `${cents(entry.premium_sold_before_fees)} before fees`,
+      help: formula([
+        'Cash credited on every sell-to-open (STO), after its own commission and fees.',
+        `Before those fees: ${cents(entry.premium_sold_before_fees)}.`,
+        'Spreads included; not net of buy-backs.',
+      ]),
+    })
+  );
+  financial.appendChild(
+    tradeLogCell('Dividends', cents(entry.dividends), {
+      help: formula(['Dividends received while this wheel held the stock.']),
+    })
+  );
+  financial.appendChild(
+    tradeLogCell('Total fees & commissions', cents(entry.total_fees_commissions), {
+      help: formula([
+        'Every commission and fee this wheel paid: option trades, share buys and share sales.',
+        'The Fees cells below can differ by a cent: one broker order split over several rows',
+        '  shows each row\u2019s share of the fee rounded to the cent.',
+      ]),
+    })
+  );
 
-  const days1 = (value) => (value === null || value === undefined ? '—' : value.toFixed(1));
-  host.appendChild(
+  // ---- 4. Capital efficiency -----------------------------------------------------
+  capital.appendChild(
+    tradeLogCell('Capital committed now', money(entry.capital_committed_now), {
+      foot:
+        entry.capital_committed_pct === null || entry.capital_committed_pct === undefined
+          ? null
+          : `${pct(entry.capital_committed_pct, 1)} of ${entry.capital_committed_pct_of}`,
+      help: formula([
+        'Collateral = Short puts (Strike × 100 × Contracts)',
+        '  + Cost basis of shares held',
+        '  + Strike × 100 per short call with untracked shares (~)',
+        '$0 once the wheel is flat.',
+      ]),
+    })
+  );
+  capital.appendChild(
+    tradeLogCell('Average collateral', notWheel ? 'n/a' : entry.avg_collateral == null ? '—' : money(entry.avg_collateral), {
+      help: notWheel
+        ? wheelHelp
+        : formula([
+            'Collateral tied up while the wheel was open, averaged over time.',
+            'The base for Annualized Wheel ROC. Stock P/L is not included.',
+          ]),
+    })
+  );
+  capital.appendChild(
+    tradeLogCell('Annualized Wheel ROC', notWheel ? 'n/a' : pct(entry.annualized_wheel_roc_pct), {
+      tone:
+        notWheel || entry.annualized_wheel_roc_pct === null
+          ? null
+          : entry.annualized_wheel_roc_pct >= 0
+          ? 'pos'
+          : 'neg',
+      prominent: true,
+      foot:
+        notWheel || entry.annualized_wheel_roc_pct === null
+          ? undefined
+          : [
+              `${cents(entry.option_realized_pl)} realized ÷ ${money(entry.avg_collateral)} avg collateral` +
+                ` × 365/${entry.days_active}`,
+              `${money(entry.capital_committed_now)} committed today - not part of this ratio`,
+            ],
+      help: notWheel
+        ? wheelHelp
+        : formula([
+            'Annualized Wheel ROC = (Option P/L ÷ Avg collateral) × (365 ÷ Days active)',
+            '  Avg collateral time-weighted while open; no stock P/L.',
+            `= (${cents(entry.option_realized_pl)} ÷ ${money(entry.avg_collateral)}) × (365 ÷ ${entry.days_active})`,
+            `= ${pct(entry.annualized_wheel_roc_pct)}`,
+          ]),
+    })
+  );
+  capital.appendChild(
     tradeLogCell(
       'Profit / day',
       notWheel ? 'n/a' : entry.profit_per_day === null ? '—' : cents(entry.profit_per_day) + '/day',
@@ -13105,7 +13209,7 @@ function renderTradeLogSummary(entry) {
       }
     )
   );
-  host.appendChild(
+  capital.appendChild(
     tradeLogCell(
       'P&L / day held',
       notWheel ? 'n/a' : entry.pl_per_day_held === null ? '—' : cents(entry.pl_per_day_held) + '/day',
@@ -13125,14 +13229,19 @@ function renderTradeLogSummary(entry) {
       }
     )
   );
-  // Both cells point at the ledger table below rather than repeating its own
-  // rows in a drill-down: every leg's own Result is already a column there
-  // (one row per opening fill, one per closing fill; a single order that
-  // closed several separately-opened lots at once is already split into
-  // separate rows, each with its own verdict), and the Wheel timeline chart
-  // above the table shows how rolls connect those legs.
-  host.appendChild(
-    tradeLogCell('Win rate (legs)', notWheel ? 'n/a' : pct(entry.win_rate_pct), {
+
+  // ---- 5. Trading statistics ----------------------------------------------------
+  // Each stat points at the ledger table below for its legs (one row per
+  // opening fill, one per closing fill), so no drill-down repeats those rows.
+  stats.appendChild(
+    tradeLogCell('Closed legs', notWheel ? 'n/a' : wholeCount(entry.closed_leg_count || 0), {
+      help: notWheel
+        ? wheelHelp
+        : formula(['Closed option legs of this wheel. Win rate and P&L per day held count these.']),
+    })
+  );
+  stats.appendChild(
+    tradeLogCell('Win rate', notWheel ? 'n/a' : pct(entry.win_rate_pct), {
       foot: notWheel ? null : `${entry.wins} / ${entry.wins + entry.losses} closed legs`,
       help: notWheel
         ? wheelHelp
@@ -13143,24 +13252,12 @@ function renderTradeLogSummary(entry) {
           ]),
     })
   );
-  host.appendChild(
+  stats.appendChild(
     tradeLogCell('Roll rate', notWheel ? 'n/a' : pct(entry.roll_rate_pct), {
       foot:
         notWheel || !entry.rollable_legs
           ? null
-          : [
-              `${entry.rolled_legs} of ${entry.rollable_legs} eligible closes rolled`,
-              `Resolved: ${entry.resolved_roll_wins}W / ${entry.resolved_roll_losses}L`,
-              entry.open_roll_chains
-                ? `${entry.open_roll_chains} open roll chain${entry.open_roll_chains === 1 ? '' : 's'}, ` +
-                  `${money(entry.open_roll_credit, { sign: true })} cumulative credit` +
-                  (entry.open_chain_credits && entry.open_chain_credits.length > 1
-                    ? ` (${entry.open_chain_credits
-                        .map((c) => `${c.chain_id}: ${money(c.net_cash, { sign: true })}`)
-                        .join(' · ')})`
-                    : '')
-                : 'No roll chain is currently open',
-            ],
+          : `${entry.rolled_legs} of ${entry.rollable_legs} eligible closes rolled`,
       help: notWheel
         ? wheelHelp
         : formula([
@@ -13169,11 +13266,46 @@ function renderTradeLogSummary(entry) {
             `= ${entry.rolled_legs} ÷ ${entry.rollable_legs}`,
             '',
             'Resolved: chain fully closed, not just rolled again. Open chains excluded.',
-            'Cumulative credit: net cash in an open chain so far, not marked to market.',
           ]),
     })
   );
-  host.appendChild(
+  stats.appendChild(
+    tradeLogCell(
+      'Resolved rolls',
+      notWheel ? 'n/a' : `${entry.resolved_roll_wins}W / ${entry.resolved_roll_losses}L`,
+      {
+        help: notWheel
+          ? wheelHelp
+          : formula([
+              'Roll chains that are fully closed: W = made money, L = lost money.',
+              'Chains still open are not counted.',
+            ]),
+      }
+    )
+  );
+  const openChainFoot = () => {
+    const chainDetail =
+      entry.open_chain_credits && entry.open_chain_credits.length > 1
+        ? ` (${entry.open_chain_credits.map((c) => `${c.chain_id}: ${money(c.net_cash, { sign: true })}`).join(' · ')})`
+        : '';
+    return `${money(entry.open_roll_credit, { sign: true })} cumulative credit${chainDetail}`;
+  };
+  stats.appendChild(
+    tradeLogCell(
+      'Open roll chains',
+      notWheel ? 'n/a' : entry.open_roll_chains ? String(entry.open_roll_chains) : 'None open',
+      {
+        foot: notWheel || !entry.open_roll_chains ? null : openChainFoot(),
+        help: notWheel
+          ? wheelHelp
+          : formula([
+              'Roll chains still open, and the net cash each has brought in so far.',
+              'Cumulative credit: net cash in an open chain so far, not marked to market.',
+            ]),
+      }
+    )
+  );
+  stats.appendChild(
     tradeLogCell('Avg days in trade', days1(entry.avg_days_in_trade), {
       help: formula([
         'Mean calendar days a closed leg of this wheel was held.',
@@ -13181,29 +13313,13 @@ function renderTradeLogSummary(entry) {
       ]),
     })
   );
-  host.appendChild(
-    tradeLogCell('Annualized Wheel ROC', notWheel ? 'n/a' : pct(entry.annualized_wheel_roc_pct), {
-      tone:
-        notWheel || entry.annualized_wheel_roc_pct === null
-          ? null
-          : entry.annualized_wheel_roc_pct >= 0
-          ? 'pos'
-          : 'neg',
-      foot:
-        notWheel || entry.annualized_wheel_roc_pct === null
-          ? undefined
-          : [
-              `${cents(entry.option_realized_pl)} realized ÷ ${money(entry.avg_collateral)} avg collateral` +
-                ` × 365/${entry.days_active}`,
-              `${money(entry.capital_committed_now)} committed today - not part of this ratio`,
-            ],
+  stats.appendChild(
+    tradeLogCell('Total days held', notWheel ? 'n/a' : wholeCount(entry.total_days_held), {
       help: notWheel
         ? wheelHelp
         : formula([
-            'Annualized Wheel ROC = (Option P/L ÷ Avg collateral) × (365 ÷ Days active)',
-            '  Avg collateral time-weighted while open; no stock P/L.',
-            `= (${cents(entry.option_realized_pl)} ÷ ${money(entry.avg_collateral)}) × (365 ÷ ${entry.days_active})`,
-            `= ${pct(entry.annualized_wheel_roc_pct)}`,
+            'Days held, counting each roll segment separately.',
+            'A same-day trade counts as 1 day.',
           ]),
     })
   );
@@ -13250,7 +13366,7 @@ function renderTradeLogTable(entry) {
     'Net cash flow',
     'Cumulative cash flow',
     'Minimum exit',
-    'Breakeven',
+    'Breakeven after this trade',
   ];
   const HEAD_HELP = {
     Type: formula([
@@ -13263,7 +13379,6 @@ function renderTradeLogTable(entry) {
     Strike: 'Option strike price.',
     'Shares / Contracts': formula([
       'Signed fill size: positive = bought/long, negative = sold/short.',
-      'Dash: dividend row.',
     ]),
     'Price / Premium': formula([
       'Per-share fill price (stock or option premium), as broker-quoted.',
@@ -13294,16 +13409,15 @@ function renderTradeLogTable(entry) {
       'A cash ledger, not a P&L figure.',
     ]),
     'Minimum exit': formula([
-      'Highest of cost basis, breakeven and wheel breakeven after this row, plus 2%, rounded up to $0.50.',
+      'Highest of cost basis, breakeven and the breakeven after this trade, plus 2%, rounded up to $0.50.',
       'Profit Target can be higher: it also counts past resistance, which only applies today.',
-      'Dash while under one share is held.',
       'Hover a cell for that row\'s math.',
     ]),
-    'Breakeven': formula([
-      'Breakeven = -Cumulative cash flow ÷ Shares held',
+    'Breakeven after this trade': formula([
+      'The breakeven right after this trade, counting open calls at the premium they brought in.',
       'Falls as premium and dividends come in.',
-      'Dash while under one share is held, or once banked cash covers the shares.',
-      'Last share-holding row = current Breakeven price.',
+      'When banked cash already exceeds the cost of the shares, there is no price left to reach.',
+      'The last share-holding row shows the Wheel breakeven, the same as the chart\'s last step.',
     ]),
   };
   const table = el('table');

@@ -667,8 +667,10 @@ class TestTradeLogUntrackedShares(unittest.TestCase):
         (row,) = [r for r in wheel["transactions"] if r["type"] != "Dividend"]
         # Real cash only: the opening shares' cost never enters this column.
         self.assertAlmostEqual(row["running_cash_flow"], 300.0, places=2)
-        # ($18,000 opening cost - $300 credit) / 300 shares, = the summary figure.
-        self.assertAlmostEqual(row["running_break_even"], 59.0, places=2)
+        # The last share-holding row is pinned to the summary's Wheel Breakeven.
+        self.assertEqual(row["running_break_even"], wheel["wheel_breakeven_price"])
+        # Cash-flow figure: ($18,000 opening cost - $300 credit) / 300 shares.
+        self.assertAlmostEqual(wheel["break_even_price"], 59.0, places=2)
         self.assertAlmostEqual(row["running_cost_basis"], 60.0, places=2)
 
     def test_no_broker_cost_leaves_the_targets_explained_but_blank(self):
